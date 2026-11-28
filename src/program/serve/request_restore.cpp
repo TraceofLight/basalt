@@ -60,8 +60,9 @@ void Request::respell_prompt() {
 bool Request::repark_incoming() {
     if (!incoming || !incoming_parked) return false;
     if (!incoming->from_slot) return runtime_.conversations->put(std::move(*incoming));
+    // with no batch slots the RAM tier keeps no slot's conversation: it leaves as a spilled one does
     runtime_.conversations->put_slot(std::move(*incoming), runtime_.bs.size());
-    return true;
+    return !runtime_.bs.empty();
 }
 
 Flow Request::restore() {
@@ -324,7 +325,8 @@ Flow Request::restore() {
     // or incoming restore overwrites the positional state it requires.
     if (const Flow flow = make_room(); flow != Flow::proceed) {
         // declined, the engine stays up: the conversation the request would have continued stays where the next
-        // request finds it.  One read from the disk tier is still there; one out of the RAM tier goes back.
+        // request finds it.  One read from the disk tier is still there; one out of the RAM tier goes back (a batch
+        // slot's goes as a spilled one does when there are no batch slots).
         if (flow == Flow::next && incoming && incoming_parked) {
             const size_t tokens = incoming->live.ids.size();
             const bool back = repark_incoming();
