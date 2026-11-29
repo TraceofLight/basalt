@@ -3,6 +3,11 @@
 #include "basalt/protocol.hpp"
 #include "qfn_state.hpp"
 #include "basalt/models/qwen4exp/decode/kv_arena.hpp"
+#include "../../../program/serve/prompt_window.hpp"
+
+#include <cstdlib>
+#include <cstring>
+#include <mutex>
 
 namespace basalt::models::qwen4exp::serve {
 
@@ -55,6 +60,119 @@ uint64_t conversation_identity(const Options& o, const basalt::core::ModelGeomet
 // disk tier holds it afterwards.
 bool QfnRuntime::disk_write(const basalt::core::ConversationSource& src, std::string& e) {
     return disk.write(src, e, [] { basalt::core::progress_beat(); });
+}
+
+// Whether disk_write_beside runs the slots' windows while it writes the state `from` holds: batch slots decode, no
+// prompt read runs beside them, no layer split, no streamed draft ring with the draft layer's K/V, and no decoding slot
+// has that state (slot 0 is the solo session's).
+bool QfnRuntime::writes_beside(const basalt::core::SessionState& from, bool draft) {
+    for (int b = 0; b < (int) bs.size(); ++b) {
+        const basalt::core::SessionState& u = *bslot_ss[0][(size_t) b];
+        if (bs[(size_t) b].active && u.gdn_state == from.gdn_state && u.qsa_states == from.qsa_states) return false;
+    }
+    return batch_on() && !ov_active && stages.empty() && (!draft || mtp_kv == nullptr || mtp_kv->kv_mode != 2);
+}
+
+// disk_write while batch slots decode (writes_beside): between the write's pieces the slots run their windows as they
+// do beside a prompt read (prompt_decode_windows, after each kBesideWriteGap of writing), and while the write waits for
+// the writer thread as often as the store calls back (about once a second), so a write of gigabytes holds them back
+// for a piece at a time instead of its whole length.  The windows leave the session's buffers alone (they run other
+// sessions), but they move the drafter's working state to their own sequences, and the store reads every byte twice
+// (its hash, then the file), so with `draft` the draft layer's K/V (src.kv.back()) is copied to RAM first and written
+// from there.  As beside a prompt read, a window grows a slot's K/V only from free VRAM and the expert tiers stay as
+// they are (ov_active).  `fatal`: a window failed.
+bool QfnRuntime::disk_write_beside(basalt::core::ConversationSource& src, const basalt::core::SessionState& from,
+                                   bool draft, std::string& e, bool& fatal) {
+    fatal = false;
+    if (!writes_beside(from, draft)) return disk_write(src, e);
+    std::vector<std::vector<uint8_t>> held;   // the draft layer's K/V, copied before any window runs
+    if (draft && !src.kv.empty()) {
+        auto& parts = src.kv.back().parts;
+        held.reserve(parts.size());
+        for (auto& b : parts) {
+            if (b.size == 0) continue;
+            std::vector<uint8_t>& h = held.emplace_back((size_t) b.size);
+            const uint8_t* at = b.view ? b.view(0, b.size) : nullptr;
+            if (at != nullptr) {
+                std::memcpy(h.data(), at, (size_t) b.size);
+            } else if (!b.read || !b.read(0, h.data(), b.size)) {
+                e = "cannot copy the draft layer's K/V";
+                return false;
+            }
+            const uint8_t* p = h.data();
+            b.read = [p](uint64_t o, uint8_t* d, uint64_t n) {
+                std::memcpy(d, p + o, (size_t) n);
+                return true;
+            };
+            b.view = [p](uint64_t o, uint64_t) -> const uint8_t* { return p + o; };
+        }
+    }
+    if (!xq_drain()) {
+        e = "an adaptive refill failed";
+        fatal = true;
+        return false;
+    }
+    apply_pending(true);
+    ov_active = true;
+    struct Off {
+        bool& on;
+        ~Off() { on = false; }
+    } off{ov_active};
+    auto seg = Clock::now();
+    int64_t wins = 0;
+    double win_ms = 0;
+    auto tick = [&] {
+        basalt::core::progress_beat();
+        if (fatal || !batch_on()) {
+            seg = Clock::now();
+            return;
+        }
+        if (Clock::now() - seg < kBesideWriteGap) return;
+        {   // a BSTOP that came meanwhile ends its slot at its next window
+            std::lock_guard<std::mutex> lk(in_mu);
+            for (auto it = in_lines.begin(); it != in_lines.end();) {
+                const int b = it->rfind("BSTOP ", 0) == 0 ? std::atoi(it->c_str() + 6) : -1;
+                if (b >= 0 && b < (int) bs.size()) {
+                    bs[(size_t) b].stop = true;
+                    it = in_lines.erase(it);
+                } else {
+                    ++it;
+                }
+            }
+        }
+        const auto tw = Clock::now();
+        try {   // (the store takes an allocation failure for its own write's: one in a window ends the request)
+            if (!basalt::program::serve::prompt_decode_windows(seg, [&] { return batch_on(); }, [&] {
+                    ++wins;
+                    return next_batch_window();
+                }))
+                fatal = true;
+        } catch (const std::bad_alloc&) {
+            e = "a batch window failed: allocation failed";
+            fatal = true;
+        }
+        win_ms += std::chrono::duration<double, std::milli>(Clock::now() - tw).count();
+        seg = Clock::now();
+    };
+    auto guard = [&fatal](basalt::core::ConversationBytes& b) {   // a window that failed ends the write
+        if (b.read)
+            b.read = [r = std::move(b.read), &fatal](uint64_t o, uint8_t* d, uint64_t n) { return !fatal && r(o, d, n); };
+        if (b.view)
+            b.view = [v = std::move(b.view), &fatal](uint64_t o, uint64_t n) -> const uint8_t* {
+                return fatal ? nullptr : v(o, n);
+            };
+    };
+    for (auto& b : src.live) guard(b);
+    for (auto& k : src.kv)
+        for (auto& b : k.parts) guard(b);
+    std::string we;
+    const bool ok = disk.write(src, we, tick);
+    if (wins > 0)
+        basalt::log::info("basalt batch", "%lld windows (%.0f ms) beside a disk-tier write of %.2f GB", (long long) wins,
+                          win_ms, (double) src.bytes() / 1e9);
+    if (!fatal) e = we;
+    else if (e.empty()) e = "a batch window failed";
+    return ok && !fatal;
 }
 
 // Save only on a switch/rewind, not on each continuing request. No graph
@@ -170,7 +288,11 @@ bool QfnRuntime::park_current(size_t held, int64_t kept) {
             return true;
         }
         reuse = {};   // its RAM goes before the write
-        const size_t need = basalt::core::ConversationStore::write_bytes(live.size());
+        // written beside the slots, the draft layer's K/V is copied to RAM first (disk_write_beside)
+        const size_t need = basalt::core::ConversationStore::write_bytes(live.size()) +
+                            (draft0 != nullptr && writes_beside(*rsp, true)
+                                 ? basalt::core::conversation_kv_bytes(*draft0, g, (int64_t) live.size(), false)
+                                 : 0);
         if (basalt::core::Admission why; !admit_streamed(need, floor, &why)) {
             refuse_parking(why, "parking (written from the session)", live.size(), need);
             return true;
@@ -179,11 +301,16 @@ bool QfnRuntime::park_current(size_t held, int64_t kept) {
         if (draft0 != nullptr && !mtp.snapshot_main(err)) return false;   // a streamed draft ring's own window
         basalt::core::ConversationSource src;
         std::string se;
-        bool stored = false;
+        bool stored = false, fatal = false;
         try {
-            stored = basalt::core::conversation_snapshot_source(src, view, *rsp, g, draft0, se) && disk_write(src, se);
+            stored = basalt::core::conversation_snapshot_source(src, view, *rsp, g, draft0, se) &&
+                     disk_write_beside(src, *rsp, draft0 != nullptr, se, fatal);
         } catch (const std::bad_alloc&) {
             se = "allocation failed";
+        }
+        if (fatal) {
+            err = se;
+            return false;
         }
         if (!stored) basalt::log::warn("basalt serve", "conversation cache: not written to disk (%s)", se.c_str());
         basalt::log::info("basalt serve", "conversation cache: %s %zu tokens in %.1f ms; parked=%zu bytes=%zu evictions=%zu snapshot_bytes=%zu reused_kv_bytes=0 (to disk, written from the session)",
