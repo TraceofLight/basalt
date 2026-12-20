@@ -185,6 +185,51 @@ std::vector<float> run_case(const Case& cs, std::mt19937& rng, bool check, std::
     return got;
 }
 
+// The per-layer embeddings (E4B): every layer's input from the context product and the token table, and a layer's gate
+// times its input.
+void ple_checks(std::mt19937& rng) {
+    const int R = 3, L = 5, W = 256, V = 7;
+    const double eps = 1e-6, ps = 1 / std::sqrt(2560.0), ts = 16.0;
+    auto ctx = randv((size_t) R * L * W, rng, 4.f), w = randv(W, rng, 0.5f);
+    std::vector<uint16_t> tab((size_t) V * L * W);
+    for (size_t i = 0; i < tab.size(); ++i) tab[i] = (uint16_t) (0x3c00 + (i * 7919) % 2000);
+    std::vector<int32_t> tok{6, 0, 3};
+    float *dc = dev(ctx), *dw = dev(w);
+    uint16_t* dt = dev(tab);
+    int32_t* dtok = dev(tok);
+    ple_combine(dc, dt, dtok, dw, (float) ps, (float) ts, (float) eps, R, L, W, nullptr);
+    std::vector<float> got = host(dc, ctx.size());
+    double err = 0;
+    for (int r = 0; r < R; ++r)
+        for (int l = 0; l < L; ++l) {
+            const size_t at = ((size_t) r * L + l) * W;
+            double ss = 0;
+            for (int i = 0; i < W; ++i) ss += (ctx[at + i] * ps) * (ctx[at + i] * ps);
+            const double inv = 1 / std::sqrt(ss / W + eps);
+            for (int i = 0; i < W; ++i) {
+                uint32_t b = (uint32_t) tab[((size_t) tok[r] * L + l) * W + i] << 16;
+                float t;
+                std::memcpy(&t, &b, 4);
+                const double want = (ctx[at + i] * ps * inv * w[i] + t * ts) * std::sqrt(0.5);
+                err = std::max(err, std::fabs(want - got[at + i]) / (1 + std::fabs(want)));
+            }
+        }
+    expect(err < 1e-5, "ple_combine", err);
+    // a layer's gate rows W apart, its inputs the second layer's of rows L * W apart
+    auto g = randv((size_t) R * W, rng, 2.f);
+    float* dg = dev(g);
+    ple_gate_mul(dg, W, dc + W, (int64_t) L * W, W, R, nullptr);
+    std::vector<float> gg = host(dg, g.size());
+    err = 0;
+    for (int r = 0; r < R; ++r)
+        for (int i = 0; i < W; ++i) {
+            const double a = g[(size_t) r * W + i];
+            const double want = 0.5 * a * (1 + std::tanh(0.7978845608028654 * (a + 0.044715 * a * a * a))) * got[((size_t) r * L + 1) * W + i];
+            err = std::max(err, std::fabs(want - gg[(size_t) r * W + i]));
+        }
+    expect(err < 1e-5, "ple_gate_mul", err);
+}
+
 void glue_checks(std::mt19937& rng) {
     const int R = 3, E = 2816, F = 2112, FP = 2176, K = 8;
     const double eps = 1e-6;
@@ -265,6 +310,7 @@ void glue_checks(std::mt19937& rng) {
             err = std::max(err, std::fabs((double) f * 53.0 - got[r * E + i]));
         }
     expect(err == 0, "embed_rows", err);
+    ple_checks(rng);
 }
 
 // Two conversations of one layer in one call against each alone: bitwise.

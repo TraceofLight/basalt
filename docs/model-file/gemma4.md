@@ -30,6 +30,12 @@ python3 tools/convert/convert.py --checkpoint gemma4-31b --drafter gemma4-31b-as
   folded in; norms and `layer_scalar` F32. The drafter's tensors as `assistant.*`, rounded the same way. With `--mlp-nvfp4`
   the MLP's `ffn_gate`, `ffn_up` and `ffn_down` are `NVFP4_PLANES` (type 45, unpadded: the widths must be multiples of 256),
   rounded as the experts are, the tensor scale as `<name>.scale`.
+- The E4B ([google/gemma-4-E4B-it](https://huggingface.co/google/gemma-4-E4B-it), text only): the layers from
+  `num_hidden_layers - num_kv_shared_layers` on read the keys and values of the last earlier layer of their kind and carry no
+  `attn_k`, `attn_v` or `attn_k_norm`; the per-layer embeddings as `per_layer_token_embd.weight` BF16 as stored,
+  `per_layer_model_proj` and each layer's `blk.N.inp_gate` and `blk.N.proj` `F8_E4M3` with a scale per matrix,
+  `per_layer_proj_norm.weight` and `blk.N.post_norm.weight` F32. Its vision tower (768 wide) and audio tower are not converted.
+  The assistant's ordered (centroid) head is not converted: the drafter keeps the whole tied head.
 - `vision/mmproj`: the vision tower as llama.cpp's clip GGUF (projector `gemma4v`): the patch embedding as the F32 convolution,
   the column and row position tables, the norms and the standardisation F32, the products and the embedding projection
   (`mm.input_projection.weight`) BF16 as stored. The 12B's patch embedder and audio projection are not converted (the
@@ -40,4 +46,5 @@ python3 tools/convert/convert.py --checkpoint gemma4-31b --drafter gemma4-31b-as
   tokenizer does.
 - `meta`: `arch` `gemma4`, the geometry (`gemma4.*`: the layer pattern, both head widths and key/value head counts, the window,
   both rotary bases and the partial factor, `k_eq_v`, the embedding scale as BF16 rounds sqrt(hidden), the softcap, the experts,
-  `gemma4.assistant.*`), the checkpoint's config and license.
+  `gemma4.assistant.*`; with the E4B `gemma4.attention.kv_source`, each layer's cache owner, `gemma4.per_layer_input_length` and
+  `gemma4.per_layer_embedding_scale`, BF16-rounded sqrt of that width), the checkpoint's config and license.
