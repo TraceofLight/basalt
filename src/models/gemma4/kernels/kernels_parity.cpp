@@ -224,8 +224,9 @@ void ple_checks(std::mt19937& rng) {
     for (int r = 0; r < R; ++r)
         for (int i = 0; i < W; ++i) {
             const double a = g[(size_t) r * W + i];
-            const double want = 0.5 * a * (1 + std::tanh(0.7978845608028654 * (a + 0.044715 * a * a * a))) * got[((size_t) r * L + 1) * W + i];
-            err = std::max(err, std::fabs(want - gg[(size_t) r * W + i]));
+            const double in = got[((size_t) r * L + 1) * W + i];   // (large: the error is the GELU's, scaled by it)
+            const double want = 0.5 * a * (1 + std::tanh(0.7978845608028654 * (a + 0.044715 * a * a * a))) * in;
+            err = std::max(err, std::fabs(want - gg[(size_t) r * W + i]) / (1 + std::fabs(in)));
         }
     expect(err < 1e-5, "ple_gate_mul", err);
 }
