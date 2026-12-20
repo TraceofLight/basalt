@@ -41,10 +41,10 @@ struct Geometry {
     bool owns_kv(int l) const { return kv_owner(l) == l; }
     /// The layer whose caches the drafter's layers of a kind read: the owner of the model's last layer of that kind (-1:
     /// the model has none).
-    int drafter_source(bool window) const {
+    int drafter_source(bool sliding) const {
         int last = -1;
         for (int l = 0; l < n_layers; ++l)
-            if (swa[(size_t) l] == window) last = l;
+            if (swa[(size_t) l] == sliding) last = l;
         return last < 0 ? -1 : kv_owner(last);
     }
     /// Layer l's attention shape: a window layer rotates every pair; a full layer the partial factor's share, and with
