@@ -17,7 +17,10 @@ routed experts) straight from the official BF16 checkpoint, for tools/convert/co
                         output head (the tied embedding or lm_head.weight) F8_E4M3 rows with an FP32 scale per row
                         (`output.scale`); the router F32 with its input scale and 1 / sqrt(hidden) folded into the
                         columns; norms and layer scalars F32 (exact). The assistant drafter's tensors (`--drafter DIR`)
-                        as `assistant.*`.
+                        as `assistant.*`. A layer that reads an earlier layer's keys and values (num_kv_shared_layers)
+                        has no attn_k, attn_v or attn_k_norm. The per-layer embeddings (hidden_size_per_layer_input):
+                        the token table per_layer_token_embd BF16 as stored, the context product per_layer_model_proj
+                        and each layer's inp_gate and proj F8_E4M3 with a scale per matrix, the norms F32.
   vision/mmproj       the vision tower as llama.cpp's clip GGUF (projector gemma4v): the patch embedding as the F32
                         convolution [out][channel][row][column], the column and row position tables F32, the products
                         BF16 as stored, the norms and the standardisation F32, the embedding projection as
@@ -43,7 +46,7 @@ import time
 import numpy as np
 
 import checkpoint as C
-from checkpoint_gemma4_config import normalize_text_config as _normalize_text_config
+from checkpoint_gemma4_config import kv_sources, normalize_text_config as _normalize_text_config
 import checkpoint_qwen35 as Q
 import model_sections as S
 
@@ -99,8 +102,7 @@ class Plan:
             raise S.ConvertError(f"config.json: model_type {mt} / {tc.get('model_type')}, expected one of "
                                  + ", ".join(f"{a} / {b}" for a, b in MODEL_TYPES.items()))
         tc = _normalize_text_config(tc)
-        for k, want in (("attention_bias", False), ("hidden_size_per_layer_input", 0), ("num_kv_shared_layers", 0),
-                        ("use_double_wide_mlp", False), ("hidden_activation", "gelu_pytorch_tanh")):
+        for k, want in (("attention_bias", False), ("use_double_wide_mlp", False), ("hidden_activation", "gelu_pytorch_tanh")):
             if tc.get(k, want) != want:
                 raise S.ConvertError(f"config.json: {k} = {tc.get(k)!r}; the engine runs {want!r}")
         if ("tie_word_embeddings" in tc and "tie_word_embeddings" in ck.config
@@ -126,12 +128,24 @@ class Plan:
         self.kinds = list(tc["layer_types"])
         self.moe = bool(tc.get("enable_moe_block"))
         self.kev = bool(tc.get("attention_k_eq_v"))
+        self.kv_src = kv_sources(tc)
+        self.n_ple = int(tc.get("hidden_size_per_layer_input") or 0)
+        if self.n_ple and (self.n_ple % PAD or tc.get("vocab_size_per_layer_input", self.n_vocab) != self.n_vocab):
+            raise S.ConvertError(f"config.json: per-layer inputs of {self.n_ple} values over a vocabulary of "
+                                 f"{tc.get('vocab_size_per_layer_input')}; the engine runs multiples of {PAD} over the "
+                                 f"model's vocabulary of {self.n_vocab}")
         self.tensors: dict[str, Tensor] = {}
+        self.unread: set[str] = set()   # checkpoint tensors the pack leaves out: a sharing layer's key and value weights
         P = TEXT
         self._f32("token_embd.weight", P + "embed_tokens.weight", [self.h, self.n_vocab], form="BF16")
         head_src = P + "embed_tokens.weight" if self.tied else "lm_head.weight"
         self._f8("output.weight", head_src, [self.h, self.n_vocab], per_row=True)
         self._f32("output_norm.weight", P + "norm.weight", [self.h])
+        if self.n_ple:
+            w = self.n_layers * self.n_ple
+            self._f32("per_layer_token_embd.weight", P + "embed_tokens_per_layer.weight", [w, self.n_vocab], form="BF16")
+            self._f8("per_layer_model_proj.weight", P + "per_layer_model_projection.weight", [self.h, w])
+            self._f32("per_layer_proj_norm.weight", P + "per_layer_projection_norm.weight", [self.n_ple])
         for l in range(self.n_layers):
             full = self.kinds[l] == "full_attention"
             hd = int(tc["global_head_dim"] if full else tc["head_dim"])
@@ -141,14 +155,18 @@ class Plan:
             b = f"blk.{l}."
             self._f32(b + "attn_norm.weight", L + "input_layernorm.weight", [self.h])
             self._f8(b + "attn_q.weight", L + "self_attn.q_proj.weight", [self.h, nq * hd])
-            self._f8(b + "attn_k.weight", L + "self_attn.k_proj.weight", [self.h, nkv * hd])
-            if not (full and self.kev):
-                self._f8(b + "attn_v.weight", L + "self_attn.v_proj.weight", [self.h, nkv * hd])
-            elif L + "self_attn.v_proj.weight" in ck.t:
-                raise S.ConvertError(f"layer {l}: attention_k_eq_v with a v_proj")
+            if self.kv_src[l] != l:   # its keys and values are layer kv_src[l]'s
+                self.unread |= {L + "self_attn." + n for n in ("k_proj.weight", "v_proj.weight", "k_norm.weight")}
+            else:
+                self._f8(b + "attn_k.weight", L + "self_attn.k_proj.weight", [self.h, nkv * hd])
+                if not (full and self.kev):
+                    self._f8(b + "attn_v.weight", L + "self_attn.v_proj.weight", [self.h, nkv * hd])
+                elif L + "self_attn.v_proj.weight" in ck.t:
+                    raise S.ConvertError(f"layer {l}: attention_k_eq_v with a v_proj")
             self._f8(b + "attn_output.weight", L + "self_attn.o_proj.weight", [nq * hd, self.h])
             self._f32(b + "attn_q_norm.weight", L + "self_attn.q_norm.weight", [hd])
-            self._f32(b + "attn_k_norm.weight", L + "self_attn.k_norm.weight", [hd])
+            if self.kv_src[l] == l:
+                self._f32(b + "attn_k_norm.weight", L + "self_attn.k_norm.weight", [hd])
             self._f32(b + "post_attention_norm.weight", L + "post_attention_layernorm.weight", [self.h])
             self._f32(b + "ffn_norm.weight", L + "pre_feedforward_layernorm.weight", [self.h])
             if mlp_nvfp4:
@@ -161,6 +179,10 @@ class Plan:
                 self._f8(b + "ffn_down.weight", L + "mlp.down_proj.weight", [self.ff_pad, self.h], pad_cols=self.ff)
             self._f32(b + "post_ffw_norm.weight", L + "post_feedforward_layernorm.weight", [self.h])
             self._f32(b + "layer_scalar", L + "layer_scalar", [1])
+            if self.n_ple:
+                self._f8(b + "inp_gate.weight", L + "per_layer_input_gate.weight", [self.h, self.n_ple])
+                self._f8(b + "proj.weight", L + "per_layer_projection.weight", [self.n_ple, self.h])
+                self._f32(b + "post_norm.weight", L + "post_per_layer_input_norm.weight", [self.h])
             if self.moe:
                 self._f32(b + "post_ffw_norm_1.weight", L + "post_feedforward_layernorm_1.weight", [self.h])
                 self._f32(b + "post_ffw_norm_2.weight", L + "post_feedforward_layernorm_2.weight", [self.h])
@@ -172,7 +194,7 @@ class Plan:
             self._drafter(drafter)
         missing = [k for k in ck.t if k.startswith((P, "lm_head.")) and ".experts." not in k
                    and ".router.per_expert_scale" not in k and ".router.scale" not in k
-                   and not any(t.src == k for t in self.tensors.values())]
+                   and k not in self.unread and not any(t.src == k for t in self.tensors.values())]
         if missing:
             raise S.ConvertError("checkpoint tensors with no pack counterpart: " + ", ".join(missing[:8]))
 
@@ -185,10 +207,13 @@ class Plan:
         tc = _normalize_text_config(tc)
         if int(c["backbone_hidden_size"]) != self.h:
             raise S.ConvertError("the drafter's backbone width is not the model's")
-        if c.get("use_ordered_embeddings"):
-            raise S.ConvertError("the drafter's ordered (centroid) head: not converted")
         if int(tc["num_kv_shared_layers"]) != int(tc["num_hidden_layers"]) or tc.get("enable_moe_block"):
             raise S.ConvertError("the drafter does not read every layer's keys from the model, or has experts")
+        if int(tc.get("hidden_size_per_layer_input") or 0):
+            raise S.ConvertError("the drafter has per-layer inputs; the engine runs a drafter without them")
+        # an ordered (centroid) head drafts over its clusters' tokens; the pack keeps the whole tied head (its centroids
+        # and token_ordering stay out): a draft is a proposal the model checks
+        self.d_ordered = bool(c.get("use_ordered_embeddings"))
         h = int(tc["hidden_size"])
         ff = pad_to(int(tc["intermediate_size"]))
         nq = int(tc["num_attention_heads"])
@@ -717,6 +742,12 @@ def model_kv(ck: C.Checkpoint, drafter: C.Checkpoint | None, name: str | None) -
     if tc.get("enable_moe_block"):
         kv.update({A + "expert_count": int(tc["num_experts"]), A + "expert_used_count": int(tc["top_k_experts"]),
                    A + "expert_feed_forward_length": int(tc["moe_intermediate_size"])})
+    src = kv_sources(tc)
+    if src != list(range(len(src))):   # layers that read an earlier layer's keys and values (E4B): the owner of each layer
+        kv[A + "attention.kv_source"] = src
+    if tc.get("hidden_size_per_layer_input"):   # per-layer embeddings (E4B): their width, and the token table's scale
+        n_ple = int(tc["hidden_size_per_layer_input"])
+        kv.update({A + "per_layer_input_length": n_ple, A + "per_layer_embedding_scale": _bf16_value(math.sqrt(n_ple))})
     if drafter is not None:
         dc, dt = drafter.config, _normalize_text_config(drafter.text)
         D = A + "assistant."
@@ -773,6 +804,16 @@ VISION_GLOBAL = {
 
 def has_vision(ck: C.Checkpoint) -> bool:
     return bool(ck.config.get("vision_config")) and VISION + "patch_embedder.input_proj.weight" in ck.t
+
+
+# the tower src/vision/encoder_cuda.cu runs (hidden size, heads, head width); the E4B's (768, 12, 64) it does not
+ENGINE_TOWER = (1152, 16, 72)
+
+
+def runs_vision(ck: C.Checkpoint) -> bool:
+    """The checkpoint has a vision tower the engine's encoder runs; any other is left out of the pack."""
+    vc = ck.config.get("vision_config") or {}
+    return has_vision(ck) and (vc.get("hidden_size"), vc.get("num_attention_heads"), vc.get("head_dim")) == ENGINE_TOWER
 
 
 def mmproj(ck: C.Checkpoint, out: pathlib.Path, name: str) -> None:
@@ -865,11 +906,14 @@ def build(a, Job, fingerprint, die) -> None:
         experts = Experts(ck, frozenset(parse_layers(a.experts_mxfp8))) if plan.moe else None
         name = a.name or "Gemma 4"
         kv = model_kv(ck, dr, name)
-        vision = has_vision(ck)
+        vision = runs_vision(ck)
         for k in ("vision_config", "audio_config"):   # the towers the pack does not carry
             if ck.config.get(k) and not (k == "vision_config" and vision):
                 print(f"not converted: the checkpoint's {ck.config[k].get('model_type')} (the pack reads text only)",
                       flush=True)
+        if plan.dr and plan.d_ordered:
+            print("the drafter's ordered (centroid) head: its centroids and token ordering are not converted, the "
+                  "drafter drafts over the whole tied head", flush=True)
     except S.ConvertError as e:
         die(str(e))
     partial, w = S.stage_pack(out)

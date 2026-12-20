@@ -1,0 +1,292 @@
+"""Tests for checkpoint_gemma4.py on a tiny E4B-shaped checkpoint: the per-layer embeddings (PLE), the layers that read an
+earlier layer's keys and values (num_kv_shared_layers) and their owners in the meta, the vision tower the engine does not
+run left out, and the assistant drafter with an ordered (centroid) head drafted over its whole tied head.
+
+    python3 tools/convert/test_checkpoint_gemma4_e4b.py
+    python3 -m unittest discover -s tools/convert -p 'test_checkpoint_gemma4_e4b.py'"""
+import json
+import multiprocessing
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+from unittest import mock
+
+import numpy as np
+
+HERE = Path(__file__).resolve().parent
+sys.path.insert(0, str(HERE))
+sys.path.insert(0, str(HERE.parent))
+import checkpoint as C  # noqa: E402
+import checkpoint_gemma4 as G  # noqa: E402
+import checkpoint_qwen35 as Q  # noqa: E402
+import model_sections as S  # noqa: E402
+from checkpoint_gemma4_config import kv_sources  # noqa: E402
+from test_checkpoint import write_safetensors  # noqa: E402
+
+rng = np.random.default_rng(11)
+
+# 6 layers, the last 3 reading the keys and values of the last layer of their kind before them (1 full, 2 sliding)
+H, FF, VOCAB, HD, HD_FULL, NQ, NKV, PLE = 128, 128, 16, 64, 128, 2, 1, 128
+KINDS = ["sliding_attention", "full_attention", "sliding_attention", "full_attention", "sliding_attention", "full_attention"]
+N, SHARED = len(KINDS), 3
+OWNERS = [0, 1, 2, 1, 2, 1]
+D_H, D_FF, D_NQ = 128, 256, 2   # the drafter
+
+
+def bf16_values(shape) -> np.ndarray:
+    x = rng.standard_normal(shape).astype(np.float32)
+    return (x.view(np.uint32) & 0xFFFF0000).view(np.float32)
+
+
+def text_config(**over) -> dict:
+    tc = {"model_type": "gemma4_text", "num_hidden_layers": N, "hidden_size": H, "intermediate_size": FF,
+          "vocab_size": VOCAB, "num_attention_heads": NQ, "num_key_value_heads": NKV, "num_global_key_value_heads": None,
+          "head_dim": HD, "global_head_dim": HD_FULL, "layer_types": KINDS, "enable_moe_block": False,
+          "attention_k_eq_v": False, "attention_bias": False, "hidden_size_per_layer_input": PLE,
+          "vocab_size_per_layer_input": VOCAB, "num_kv_shared_layers": SHARED, "use_double_wide_mlp": False,
+          "hidden_activation": "gelu_pytorch_tanh", "tie_word_embeddings": True, "max_position_embeddings": 4096,
+          "rms_norm_eps": 1e-6, "sliding_window": 512, "final_logit_softcapping": 30.0,
+          "rope_parameters": {"full_attention": {"partial_rotary_factor": 0.25, "rope_theta": 1e6, "rope_type": "proportional"},
+                              "sliding_attention": {"rope_theta": 1e4, "rope_type": "default"}}}
+    tc.update(over)
+    return tc
+
+
+class Tensors:
+    def __init__(self):
+        self.v, self.t = {}, {}
+
+    def add(self, name, sh):
+        self.v[name] = bf16_values(sh)
+        self.t[name] = ("BF16", sh, (self.v[name].view(np.uint32) >> 16).astype("<u2").tobytes())
+
+
+def write_e4b(d: Path, shared_kv_weights: bool = False, **over) -> dict:
+    """The checkpoint; `shared_kv_weights`: the sharing layers keep the k/v weights transformers ignores on load."""
+    G._AMAX.clear()
+    G._ROW_AMAX.clear()
+    tc = text_config(**over)
+    n_ple = tc["hidden_size_per_layer_input"]
+    T, P = Tensors(), G.TEXT
+    T.add(P + "embed_tokens.weight", (VOCAB, H))
+    T.add(P + "norm.weight", (H,))
+    if n_ple:
+        T.add(P + "embed_tokens_per_layer.weight", (VOCAB, N * n_ple))
+        T.add(P + "per_layer_model_projection.weight", (N * n_ple, H))
+        T.add(P + "per_layer_projection_norm.weight", (n_ple,))
+    for l, kind in enumerate(KINDS):
+        L, hd = f"{P}layers.{l}.", HD_FULL if kind == "full_attention" else HD
+        T.add(L + "input_layernorm.weight", (H,))
+        T.add(L + "self_attn.q_proj.weight", (NQ * hd, H))
+        if OWNERS[l] == l or shared_kv_weights:
+            T.add(L + "self_attn.k_proj.weight", (NKV * hd, H))
+            T.add(L + "self_attn.v_proj.weight", (NKV * hd, H))
+            T.add(L + "self_attn.k_norm.weight", (hd,))
+        T.add(L + "self_attn.o_proj.weight", (H, NQ * hd))
+        T.add(L + "self_attn.q_norm.weight", (hd,))
+        for k in ("post_attention_layernorm", "pre_feedforward_layernorm", "post_feedforward_layernorm"):
+            T.add(L + k + ".weight", (H,))
+        T.add(L + "mlp.gate_proj.weight", (FF, H))
+        T.add(L + "mlp.up_proj.weight", (FF, H))
+        T.add(L + "mlp.down_proj.weight", (H, FF))
+        T.add(L + "layer_scalar", (1,))
+        if n_ple:
+            T.add(L + "per_layer_input_gate.weight", (n_ple, H))
+            T.add(L + "per_layer_projection.weight", (H, n_ple))
+            T.add(L + "post_per_layer_input_norm.weight", (H,))
+    write_safetensors(d / "model-00001-of-00001.safetensors", T.t)
+    (d / "config.json").write_text(json.dumps({"model_type": "gemma4", "text_config": tc, "image_token_id": 15}))
+    return T.v
+
+
+def write_drafter(d: Path, ordered: bool = True, **over) -> dict:
+    kinds = ["sliding_attention", "full_attention"]
+    tc = text_config(num_hidden_layers=2, hidden_size=D_H, intermediate_size=D_FF, num_attention_heads=D_NQ,
+                     layer_types=kinds, num_kv_shared_layers=2, hidden_size_per_layer_input=0,
+                     vocab_size_per_layer_input=0, final_logit_softcapping=None)
+    tc.update(over)
+    T, A = Tensors(), G.ASSIST
+    T.add(A + "embed_tokens.weight", (VOCAB, D_H))
+    T.add(A + "norm.weight", (D_H,))
+    T.add("pre_projection.weight", (D_H, 2 * H))
+    T.add("post_projection.weight", (H, D_H))
+    for l, kind in enumerate(kinds):
+        L, hd = f"{A}layers.{l}.", HD_FULL if kind == "full_attention" else HD
+        T.add(L + "input_layernorm.weight", (D_H,))
+        T.add(L + "self_attn.q_proj.weight", (D_NQ * hd, D_H))
+        T.add(L + "self_attn.o_proj.weight", (D_H, D_NQ * hd))
+        T.add(L + "self_attn.q_norm.weight", (hd,))
+        for k in ("post_attention_layernorm", "pre_feedforward_layernorm", "post_feedforward_layernorm"):
+            T.add(L + k + ".weight", (D_H,))
+        T.add(L + "mlp.gate_proj.weight", (D_FF, D_H))
+        T.add(L + "mlp.up_proj.weight", (D_FF, D_H))
+        T.add(L + "mlp.down_proj.weight", (D_H, D_FF))
+        T.add(L + "layer_scalar", (1,))
+    if ordered:   # 4 clusters of 4 tokens
+        T.add("masked_embedding.centroids.weight", (4, D_H))
+        T.t["masked_embedding.token_ordering"] = ("I64", (VOCAB,), np.arange(VOCAB, dtype="<i8").tobytes())
+    write_safetensors(d / "model.safetensors", T.t)
+    (d / "config.json").write_text(json.dumps({
+        "model_type": "gemma4_assistant", "backbone_hidden_size": H, "use_ordered_embeddings": ordered,
+        "num_centroids": 4, "centroid_intermediate_top_k": 2, "text_config": tc}))
+    return T.v
+
+
+class KvSources(unittest.TestCase):
+    def test_e4b_reads_layers_22_and_23(self):
+        kinds = (["sliding_attention"] * 5 + ["full_attention"]) * 7
+        src = kv_sources({"num_hidden_layers": 42, "num_kv_shared_layers": 18, "layer_types": kinds})
+        self.assertEqual(src[:24], list(range(24)))
+        self.assertEqual(src[24:], [23 if k == "full_attention" else 22 for k in kinds[24:]])
+
+    def test_no_sharing_is_every_layer_its_own(self):
+        for shared in (0, None):
+            self.assertEqual(kv_sources({"num_hidden_layers": 3, "num_kv_shared_layers": shared,
+                                         "layer_types": ["sliding_attention"] * 3}), [0, 1, 2])
+        self.assertEqual(kv_sources({"num_hidden_layers": 2, "layer_types": ["full_attention"] * 2}), [0, 1])
+
+    def test_a_kind_with_no_owner_or_every_layer_shared_is_refused(self):
+        with self.assertRaisesRegex(S.ConvertError, "layer 2 reads the keys of a full_attention layer"):
+            kv_sources({"num_hidden_layers": 3, "num_kv_shared_layers": 1,
+                        "layer_types": ["sliding_attention", "sliding_attention", "full_attention"]})
+        with self.assertRaisesRegex(S.ConvertError, "num_kv_shared_layers = 3"):
+            kv_sources({"num_hidden_layers": 3, "num_kv_shared_layers": 3, "layer_types": ["sliding_attention"] * 3})
+
+
+class E4bPlan(unittest.TestCase):
+    def plan(self, d: Path, **kw):
+        vals = write_e4b(d, **kw)
+        return G.Plan(C.Checkpoint(d), None), vals
+
+    def test_sharing_layers_have_no_keys_or_values(self):
+        for keep in (False, True):   # the k/v weights transformers ignores on load may be in the checkpoint or not
+            with tempfile.TemporaryDirectory() as tmp:
+                plan, _ = self.plan(Path(tmp), shared_kv_weights=keep)
+                self.assertEqual(plan.kv_src, OWNERS)
+                for l in range(N):
+                    b, own = f"blk.{l}.", OWNERS[l] == l
+                    for n in ("attn_k.weight", "attn_k.scale", "attn_v.weight", "attn_v.scale", "attn_k_norm.weight"):
+                        self.assertEqual(b + n in plan.tensors, own, (keep, b + n))
+                    for n in ("attn_q.weight", "attn_output.weight", "attn_q_norm.weight", "ffn_down.weight"):
+                        self.assertIn(b + n, plan.tensors)
+
+    def test_per_layer_embeddings_forms_and_shapes(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            plan, vals = self.plan(Path(tmp))
+            t = plan.tensors
+            W = N * PLE
+            want = {"per_layer_token_embd.weight": ("BF16", [W, VOCAB]), "per_layer_model_proj.weight": ("F8_E4M3", [H, W]),
+                    "per_layer_model_proj.scale": ("F32", [1]), "per_layer_proj_norm.weight": ("F32", [PLE])}
+            for l in range(N):
+                want.update({f"blk.{l}.inp_gate.weight": ("F8_E4M3", [H, PLE]), f"blk.{l}.inp_gate.scale": ("F32", [1]),
+                             f"blk.{l}.proj.weight": ("F8_E4M3", [PLE, H]), f"blk.{l}.proj.scale": ("F32", [1]),
+                             f"blk.{l}.post_norm.weight": ("F32", [H])})
+            for name, (form, ne) in want.items():
+                self.assertEqual((t[name].form, t[name].ne), (form, ne), name)
+            src = vals[G.TEXT + "embed_tokens_per_layer.weight"]
+            self.assertEqual(plan.float_bytes("per_layer_token_embd.weight"), (src.view(np.uint32) >> 16).astype("<u2").tobytes())
+            gate = vals[G.TEXT + "layers.4.per_layer_input_gate.weight"]
+            sc = G._f8_scale(float(np.abs(gate).max()))
+            self.assertEqual(plan.float_bytes("blk.4.inp_gate.scale"), np.array([sc], "<f4").tobytes())
+            with multiprocessing.Pool(1) as pool:
+                got = b"".join(plan.chunks("blk.4.inp_gate.weight", pool))
+            self.assertEqual(got, Q.e4m3_round(gate.astype(np.float64) / np.float64(sc)).tobytes())
+
+    def test_per_layer_embeddings_the_engine_does_not_run_are_refused(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            with self.assertRaisesRegex(S.ConvertError, "per-layer inputs of 64 values"):
+                self.plan(Path(tmp), hidden_size_per_layer_input=64)
+            with self.assertRaisesRegex(S.ConvertError, "over a vocabulary of 8"):
+                self.plan(Path(tmp), vocab_size_per_layer_input=8)
+
+    def test_a_per_layer_tensor_the_plan_misses_is_refused(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            d = Path(tmp)
+            write_e4b(d)
+            cfg = json.loads((d / "config.json").read_text())
+            cfg["text_config"]["hidden_size_per_layer_input"] = 0
+            (d / "config.json").write_text(json.dumps(cfg))
+            with self.assertRaisesRegex(S.ConvertError, "no pack counterpart"):
+                G.Plan(C.Checkpoint(d), None)
+
+
+class E4bMeta(unittest.TestCase):
+    def kv(self, **over):
+        with tempfile.TemporaryDirectory() as tmp:
+            d = Path(tmp)
+            (d / "config.json").write_text(json.dumps({"model_type": "gemma4", "text_config": text_config(**over),
+                                                       "image_token_id": 15}))
+            (d / "model-00001-of-00001.safetensors").write_bytes(b"")
+            ck = mock.Mock(config=json.loads((d / "config.json").read_text()), dir=d)
+            ck.text = ck.config["text_config"]
+            with mock.patch.object(G, "tokenizer_kv", return_value={}):
+                return G.model_kv(ck, None, "Tiny")
+
+    def test_the_owners_and_the_per_layer_width(self):
+        kv = self.kv()
+        self.assertEqual(kv["gemma4.attention.kv_source"], OWNERS)
+        self.assertEqual(kv["gemma4.per_layer_input_length"], PLE)
+        self.assertEqual(kv["gemma4.per_layer_embedding_scale"], G._bf16_value(np.sqrt(PLE)))
+
+    def test_a_model_without_them_has_no_new_keys(self):
+        kv = self.kv(hidden_size_per_layer_input=0, num_kv_shared_layers=0)
+        for k in ("gemma4.attention.kv_source", "gemma4.per_layer_input_length", "gemma4.per_layer_embedding_scale"):
+            self.assertNotIn(k, kv)
+
+
+class E4bVision(unittest.TestCase):
+    def runs(self, vc: dict) -> bool:
+        from test_checkpoint_gemma4 import Fixture
+        with tempfile.TemporaryDirectory() as tmp:
+            Fixture(Path(tmp), vision_cfg=vc)
+            ck = C.Checkpoint(Path(tmp))
+            return G.has_vision(ck), G.runs_vision(ck)
+
+    def test_the_e4b_tower_stays_out(self):
+        self.assertEqual(self.runs({"hidden_size": 768, "num_attention_heads": 12, "head_dim": 64,
+                                    "use_clipped_linears": True, "standardize": False}), (True, False))
+
+    def test_the_31b_tower_goes_in(self):
+        self.assertEqual(self.runs({"hidden_size": 1152, "num_attention_heads": 16, "head_dim": 72}), (True, True))
+
+
+class E4bDrafter(unittest.TestCase):
+    def plan(self, **over):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        d = Path(tmp.name)
+        (d / "model").mkdir()
+        (d / "assistant").mkdir()
+        write_e4b(d / "model")
+        vals = write_drafter(d / "assistant", **over)
+        return G.Plan(C.Checkpoint(d / "model"), C.Checkpoint(d / "assistant", single=True)), vals
+
+    def test_an_ordered_head_drafts_over_the_whole_tied_head(self):
+        plan, vals = self.plan()
+        self.assertTrue(plan.d_ordered)
+        head = plan.tensors["assistant.head.weight"]
+        self.assertEqual((head.form, head.src, head.ne), ("F8_E4M3", G.ASSIST + "embed_tokens.weight", [D_H, VOCAB]))
+        self.assertEqual(plan.tensors["assistant.head.scale"].how, "row_scales")
+        self.assertFalse([n for n, t in plan.tensors.items() if "centroid" in t.src or "token_ordering" in t.src])
+        emb = vals[G.ASSIST + "embed_tokens.weight"]
+        sc = Q.f8q_row_scales(np.abs(emb).max(-1))
+        self.assertEqual(plan.float_bytes("assistant.head.scale"), sc.astype("<f4").tobytes())
+        with multiprocessing.Pool(1) as pool:
+            got = b"".join(plan.chunks("assistant.head.weight", pool))
+        self.assertEqual(got, Q.e4m3_round(emb.astype(np.float64) / sc.astype(np.float64)[:, None]).tobytes())
+        for l in range(2):   # every drafter layer reads the model's keys: no projection of its own
+            self.assertNotIn(f"assistant.blk.{l}.attn_k.weight", plan.tensors)
+
+    def test_a_plain_head_still_converts(self):
+        plan, _ = self.plan(ordered=False)
+        self.assertFalse(plan.d_ordered)
+        self.assertIn("assistant.head.weight", plan.tensors)
+
+    def test_a_drafter_with_per_layer_inputs_is_refused(self):
+        with self.assertRaisesRegex(S.ConvertError, "the drafter has per-layer inputs"):
+            self.plan(hidden_size_per_layer_input=PLE)
+
+
+if __name__ == "__main__":
+    unittest.main()
