@@ -15,7 +15,7 @@ from pathlib import Path
 from typing import NamedTuple
 
 from serve.engine import lifeline
-from serve.engine.image_source import VIDEO, ImageSources, load_image
+from serve.engine.image_source import AUDIO, VIDEO, ImageSources, load_image
 from serve.util.console import tagged
 
 # Reads of the encoder's pipe have a timeout: a read that never returns would hold the request turn for good.
@@ -189,6 +189,17 @@ def video_rows(line: str) -> VideoRows:
     return VideoRows(int(w[1]), int(w[2]) * int(w[3]), [float(t) for t in w[5].split(",")])
 
 
+class AudioRows(NamedTuple):
+    """An encoded audio clip: one chunk row count per 30 s segment."""
+    chunks: list
+
+
+def audio_rows(line: str) -> AudioRows:
+    """An audio reply's `OK <n_chunks> <c0,c1,...> <ms>` as AudioRows."""
+    w = line.split()
+    return AudioRows([int(c) for c in w[2].split(",")])
+
+
 class MediaManifest(os.PathLike):
     """Engine-owned media handles with a verified-byte fallback for cache eviction or restart."""
 
@@ -238,6 +249,7 @@ class Vision:
         self._media_handles: dict[str, str] = {}
         self.pinned: dict[str, int] = {}                # image -> requests using it
         self.videos: dict[str, VideoRows] = {}          # a cached video's groups, beside its cache entry
+        self.audios: dict[str, AudioRows] = {}          # a cached audio's chunk rows, beside its cache entry
         self.raw_keys: dict[str, str] = {}              # raw image sha256 -> normalized cache key
         if start:
             try:
@@ -349,9 +361,16 @@ class Vision:
         """Whether the encoder reads video ("on ..." / "off <reason>"); None before it has said."""
         return self.video
 
+    def audio_state(self):
+        return None
+
     def read_video(self, source, allowed: ImageSources | None = None) -> bytes:
         """A video's bytes, read under the request's policy (VIDEO_MAX_BYTES at most). Decoding is the encoder's."""
         return load_image(source, allowed, VIDEO)
+
+    def read_audio(self, source, allowed: ImageSources | None = None) -> bytes:
+        """An audio clip's bytes, read under the request's policy (AUDIO_MAX_BYTES at most)."""
+        return load_image(source, allowed, AUDIO)
 
     def unload(self):
         """Stop the encoder; encoded images stay cached on disk."""
@@ -485,6 +504,8 @@ class Vision:
                 if kind == "image":
                     parts.append(images[k])             # (verified bytes, token count)
                     k += 1
+                elif kind == "audio":
+                    parts.append(self._encode_audio(data, pins))               # (verified bytes, AudioRows)
                 else:
                     parts.append(self._encode_video(data, opts or {}, pins))   # (verified bytes, VideoRows)
             return self._combine(parts), [r for _, r in parts]
@@ -551,6 +572,34 @@ class Vision:
             self.videos[key] = rows
             blob, _ = self._remember(key, out, rows.groups * rows.rows)
             return blob, rows
+
+    def _encode_audio(self, data: bytes, pins: list[str]) -> tuple[bytes, AudioRows]:
+        key = hashlib.sha256(b"audio\0" + data).hexdigest()[:32]
+        with self.lock:
+            self._pin(key, pins)
+            blob = self._read_verified(key)
+            if blob is not None and key in self.audios:
+                return blob, self.audios[key]
+            tag = uuid.uuid4().hex[:8]
+            directory = self._ensure_workdir()
+            aud, part, out = directory / f"{key}-{tag}.aud", directory / f"{key}-{tag}.part", directory / f"{key}.sve"
+            aud.write_bytes(data)
+            try:
+                line = self._enca(aud, part)
+            finally:
+                _unlink_quietly(aud)
+            if not line.startswith("OK"):
+                _unlink_quietly(part)
+                raise ValueError("the audio could not be read: " + (line[4:] if line.startswith("ERR") else
+                                                                     "the audio encoder stopped"))
+            os.replace(part, out)
+            rows = audio_rows(line)
+            self.audios[key] = rows
+            blob, _ = self._remember(key, out, sum(rows.chunks))
+            return blob, rows
+
+    def _enca(self, audio: Path, out: Path) -> str:
+        return "ERR this encoder reads no audio"
 
     def _encv(self, video: Path, out: Path, words: str) -> str:
         """One ENCV round trip with the sidecar: its `OK <groups> ...` or `ERR ...` line."""
@@ -692,6 +741,7 @@ class Vision:
             _unlink_quietly(entry[0])
             self.cache_bytes -= entry[2]
             self.videos.pop(key, None)
+            getattr(self, "audios", {}).pop(key, None)
 
     def _evict(self) -> None:
         for k in [k for k in self.cache if k not in self.pinned]:
@@ -703,6 +753,7 @@ class Vision:
             _unlink_quietly(path)
             self.cache_bytes -= size
             self.videos.pop(k, None)
+            getattr(self, "audios", {}).pop(k, None)
 
     def _quit(self):
         with self.lock:                                   # the encodes write under it: QUIT must not split one
@@ -750,6 +801,7 @@ class EngineVision(Vision):
         self._media_handles: dict[str, str] = {}
         self.pinned: dict[str, int] = {}
         self.videos: dict[str, VideoRows] = {}
+        self.audios: dict[str, AudioRows] = {}
         self.raw_keys: dict[str, str] = {}
 
     def attach(self, engine) -> None:
@@ -761,9 +813,17 @@ class EngineVision(Vision):
         """Whether the engine's encoder reads video, from its start lines; None before the engine has run."""
         return getattr(self.engine, "video", None)
 
+    def audio_state(self):
+        """Whether the engine's encoder reads audio, from its start lines; None before the engine has run."""
+        return getattr(self.engine, "audio", None)
+
     def _encv(self, video: Path, out: Path, words: str) -> str:
         """ENCV over the engine's own pipe: the engine borrows its slots once for the video's groups."""
         return self.engine.encode_video(video, out, words)
+
+    def _enca(self, audio: Path, out: Path) -> str:
+        """ENCA over the engine's own pipe: the engine borrows its slots once for the audio's chunks."""
+        return self.engine.encode_audio(audio, out)
 
     def alive(self) -> bool:                            # the engine's life is the engine's business
         return True

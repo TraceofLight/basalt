@@ -543,7 +543,8 @@ def build_model(a, cfg: dict, logs, multi: bool, known) -> Service:
                                   # with per-card counts the pool's slots are their sum, not the largest
                                   "slots": sum(cfg["max_running_cards"]) if isinstance(cfg.get("max_running_cards"), list)
                                   else (a.max_running or None),
-                                  "video": vision is not None and bool(dialect.video_pad)}.items() if v}   # reads video, known before a load
+                                  "video": vision is not None and bool(dialect.video_pad),
+                                  "audio": vision is not None and bool(dialect.audio_pad)}.items() if v}   # reads video, known before a load
     if multi:
         svc.start_tries = SWAP_START_TRIES
     return svc

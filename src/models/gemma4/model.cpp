@@ -473,6 +473,16 @@ model::Result Gemma4Model::plan(const model::LoadRequest& req, core::LoadPlan& r
                           "path's buffers (%.2f GiB)",
                           (double) vis_.weights_bytes() / (double) kGiB, (double) vision_modules / (double) kMiB,
                           (double) region / (double) kGiB, (double) lent / (double) kGiB);
+        if (!pack_.audio.empty() && pack_.audio.bytes > 0) {
+            if (!aud_.stage(pack_.audio, g.n_embd, err)) return fail("audio: " + err);
+            const uint64_t areg = aud_.region_bytes();
+            if (areg > lent) vision_room = std::max(vision_room, areg - lent);
+            aud_.set_lender({[this](uint64_t bytes, std::string& e) { return lend_room(bytes, e); }, [this] { refill(); }});
+            basalt::log::info("basalt gemma4", "audio encoder: %.2f GiB staged in page-locked RAM, a request's audio takes %.2f GiB "
+                              "of the card while encoded, lent by the prompt path's buffers (%.2f GiB)",
+                              (double) aud_.weights_bytes() / (double) kGiB, (double) areg / (double) kGiB,
+                              (double) lent / (double) kGiB);
+        }
     }
 
     // the context: what the weights leave, less the card's spare

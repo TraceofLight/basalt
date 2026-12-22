@@ -78,7 +78,8 @@ Flow Request::read_prompt() {
     media_at = -1;
     media_prefix_at = -1;
     const auto is_pad = [&](int64_t id) {
-        return id == runtime_.o.image_pad_id || (runtime_.o.video_pad_id >= 0 && id == runtime_.o.video_pad_id);
+        return id == runtime_.o.image_pad_id || (runtime_.o.video_pad_id >= 0 && id == runtime_.o.video_pad_id) ||
+               (runtime_.o.audio_pad_id >= 0 && id == runtime_.o.audio_pad_id);
     };
     if (runtime_.o.prompt_cache > 0 && !runtime_.req_imgs.empty()) {
         int64_t end = runtime_.req_imgs.back().start;

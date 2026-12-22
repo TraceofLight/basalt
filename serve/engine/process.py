@@ -317,6 +317,7 @@ class ProcessEngine(EngineControl, EngineSlots, EngineBatch, EngineSolo):
         with self._slot_drafts_lock:
             self.slot_drafts = {}
         self.video = None                # the in-engine encoder's VIDEO line: "on ..." or "off <reason>"
+        self.audio = None                # the in-engine encoder's AUDIO line: "on" when audio encoder is staged
         self.prefill_tok_s_mean = None
         self.progress = None             # (read, total) prompt tokens, from PP lines
         try:                            # a release's BUILD.json gives its version
@@ -412,6 +413,9 @@ class ProcessEngine(EngineControl, EngineSlots, EngineBatch, EngineSolo):
                 kv_rooms.extend(info_kv_rooms(line))
             if line.startswith("VIDEO "):                # whether the in-engine encoder reads video
                 self.video = line[6:].strip()
+            if line.startswith("AUDIO "):
+                self.audio = line[6:].strip()
+                continue
             if line.startswith("READY"):
                 f = line.split()
                 try:
