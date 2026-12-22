@@ -629,6 +629,227 @@ void bench() {
 
 }  // namespace
 
+// ---- E4B pooled tower (768 wide, 12 heads of 64, FFN 3072) with active Gemma4ClippableLinear bounds -------------------
+void check_e4b_clipped() {
+    constexpr int EE = 768, FF = 3072, HH = 12, DD = 64, PAIRS = DD / 2, HALF = PAIRS / 2;
+    std::map<std::string, std::vector<float>> we;
+    auto add_f = [&](Gguf& g, const std::string& name, std::vector<uint64_t> ne, std::vector<float> v) {
+        g.tensor(name, ne, 0, v.data(), v.size() * 4);
+        we[name] = std::move(v);
+    };
+    auto add_b = [&](Gguf& g, const std::string& name, std::vector<uint64_t> ne, std::vector<float> v) {
+        std::vector<uint16_t> b(v.size());
+        for (size_t i = 0; i < v.size(); ++i) { b[i] = bf16(v[i]); v[i] = unbf16(b[i]); }
+        g.tensor(name, ne, 30, b.data(), b.size() * 2);
+        we[name] = std::move(v);
+    };
+    auto add_cl = [&](Gguf& g, const std::string& base, float ilo, float ihi, float olo, float ohi) {
+        add_f(g, base + ".input_min", {1}, {ilo});
+        add_f(g, base + ".input_max", {1}, {ihi});
+        add_f(g, base + ".output_min", {1}, {olo});
+        add_f(g, base + ".output_max", {1}, {ohi});
+    };
+    auto hclamp = [](float x, float lo, float hi) { return std::min(hi, std::max(lo, x)); };
+
+    const std::string path = "pool_encoder_parity_e4b.gguf";
+    {
+        Gguf g;
+        g.kv_str("general.architecture", "clip");
+        g.kv_str("clip.vision.projector_type", "pooled_test");
+        g.kv_u32("clip.vision.image_size", S * P);
+        g.kv_u32("clip.vision.patch_size", P);
+        g.kv_u32("clip.vision.embedding_length", EE);
+        g.kv_u32("clip.vision.feed_forward_length", FF);
+        g.kv_u32("clip.vision.block_count", LAYERS);
+        g.kv_u32("clip.vision.attention.head_count", HH);
+        g.kv_u32("clip.vision.projection_dim", PROJ);
+        g.kv_u32("clip.vision.projector.scale_factor", K);
+        g.kv_f32("clip.vision.attention.layer_norm_epsilon", kEps);
+        g.kv_f32("clip.vision.rope.freq_base", kTheta);
+        g.kv_f32s("clip.vision.image_mean", {0.f, 0.f, 0.f});
+        g.kv_f32s("clip.vision.image_std", {1.f, 1.f, 1.f});
+        add_f(g, "v.patch_embd.weight", {P, P, 3, EE}, randn_bf16((size_t) EE * PV, 0.05f));
+        add_f(g, "v.position_embd.weight", {EE, S, 2}, randn_bf16((size_t) 2 * S * EE, 0.5f));
+        add_f(g, "v.std_bias", {EE}, std::vector<float>(EE, 0.f));
+        add_f(g, "v.std_scale", {EE}, std::vector<float>(EE, 1.f));
+        for (int l = 0; l < LAYERS; ++l) {
+            const std::string p = "v.blk." + std::to_string(l) + ".";
+            for (const char* n : {"ln1", "attn_post_norm", "ln2", "ffn_post_norm"})
+                add_f(g, p + n + ".weight", {EE}, randn_bf16(EE, 0.1f, 1.f));
+            add_f(g, p + "attn_q_norm.weight", {DD}, randn_bf16(DD, 0.1f, 1.f));
+            add_f(g, p + "attn_k_norm.weight", {DD}, randn_bf16(DD, 0.1f, 1.f));
+            for (const char* n : {"attn_q", "attn_k", "attn_v", "attn_out"})
+                add_b(g, p + n + ".weight", {EE, EE}, randn((size_t) EE * EE, 0.04f));
+            add_b(g, p + "ffn_gate.weight", {EE, FF}, randn((size_t) EE * FF, 0.04f));
+            add_b(g, p + "ffn_up.weight", {EE, FF}, randn((size_t) EE * FF, 0.04f));
+            add_b(g, p + "ffn_down.weight", {FF, EE}, randn((size_t) EE * FF, 0.04f));
+            // tight bounds so every linear's input and output clamps actively fire
+            add_cl(g, p + "attn_q", -0.55f, 0.60f, -0.45f, 0.50f);
+            add_cl(g, p + "attn_k", -0.55f, 0.60f, -0.40f, 0.42f);
+            add_cl(g, p + "attn_v", -0.55f, 0.60f, -0.35f, 0.38f);
+            add_cl(g, p + "attn_out", -0.50f, 0.48f, -0.42f, 0.44f);
+            add_cl(g, p + "ffn_gate", -0.52f, 0.58f, -0.48f, 0.46f);
+            add_cl(g, p + "ffn_up", -0.52f, 0.58f, -0.44f, 0.49f);
+            add_cl(g, p + "ffn_down", -0.30f, 0.32f, -0.50f, 0.52f);
+        }
+        add_b(g, "mm.input_projection.weight", {EE, PROJ}, randn((size_t) PROJ * EE, 0.04f));
+        const std::string b = g.bytes();
+        std::FILE* f = std::fopen(path.c_str(), "wb");
+        if (!f || std::fwrite(b.data(), 1, b.size(), f) != b.size()) { std::printf("cannot write %s\n", path.c_str()); std::exit(2); }
+        std::fclose(f);
+    }
+
+    auto ref_e4b = [&](const Image& img) {
+        std::map<std::string, std::vector<float>> tap;
+        const int gx = img.w / P, n = gx * (img.h / P), m = n / (K * K);
+        std::vector<float> x = matmul(host_patch_rows(img), we["v.patch_embd.weight"], n, PV, EE);
+        const std::vector<float>& tab = we["v.position_embd.weight"];
+        for (int t = 0; t < n; ++t) {
+            int py, px;
+            pool_at(t, gx, py, px);
+            for (int c = 0; c < EE; ++c) x[(size_t) t * EE + c] += tab[(size_t) px * EE + c] + tab[((size_t) S + py) * EE + c];
+        }
+        tap["embed"] = x;
+        auto rms_cl = [&](const std::vector<float>& in, const std::vector<float>& w, float lo, float hi) {
+            std::vector<float> y(in.size());
+            for (int t = 0; t < n; ++t) {
+                double s = 0;
+                for (int c = 0; c < EE; ++c) s += (double) in[(size_t) t * EE + c] * in[(size_t) t * EE + c];
+                const double inv = 1.0 / std::sqrt(s / EE + kEps);
+                for (int c = 0; c < EE; ++c)
+                    y[(size_t) t * EE + c] = round_bf16(hclamp((float) (in[(size_t) t * EE + c] * inv * w[c]), lo, hi));
+            }
+            return y;
+        };
+        auto norm_add_cl = [&](std::vector<float>& dst, const std::vector<float>& gv, const std::vector<float>& w, float lo, float hi) {
+            for (int t = 0; t < n; ++t) {
+                double s = 0;
+                std::vector<float> cv(EE);
+                for (int c = 0; c < EE; ++c) { cv[c] = hclamp(gv[(size_t) t * EE + c], lo, hi); s += (double) cv[c] * cv[c]; }
+                const double inv = 1.0 / std::sqrt(s / EE + kEps);
+                for (int c = 0; c < EE; ++c) dst[(size_t) t * EE + c] += (float) (cv[c] * inv * w[c]);
+            }
+        };
+        for (int l = 0; l < LAYERS; ++l) {
+            const std::string p = "v.blk." + std::to_string(l) + ".";
+            std::vector<float> wqkv = we[p + "attn_q.weight"];
+            wqkv.insert(wqkv.end(), we[p + "attn_k.weight"].begin(), we[p + "attn_k.weight"].end());
+            wqkv.insert(wqkv.end(), we[p + "attn_v.weight"].begin(), we[p + "attn_v.weight"].end());
+            const std::vector<float> g =
+                matmul(rms_cl(x, we[p + "ln1.weight"], we[p + "attn_q.input_min"][0], we[p + "attn_q.input_max"][0]), wqkv, n, EE, 3 * EE);
+            const float olo[3] = {we[p + "attn_q.output_min"][0], we[p + "attn_k.output_min"][0], we[p + "attn_v.output_min"][0]};
+            const float ohi[3] = {we[p + "attn_q.output_max"][0], we[p + "attn_k.output_max"][0], we[p + "attn_v.output_max"][0]};
+            std::vector<float> q((size_t) HH * n * DD), k = q, v = q;
+            for (int t = 0; t < n; ++t) {
+                int py, px;
+                pool_at(t, gx, py, px);
+                for (int part = 0; part < 3; ++part)
+                    for (int h = 0; h < HH; ++h) {
+                        const float* src = g.data() + (size_t) t * 3 * EE + part * EE + h * DD;
+                        double ss = 0, cv[DD];
+                        for (int d = 0; d < DD; ++d) { cv[d] = hclamp(src[d], olo[part], ohi[part]); ss += cv[d] * cv[d]; }
+                        const double inv = 1.0 / std::sqrt(ss / DD + kEps);
+                        const std::vector<float>& nw = we[p + (part == 0 ? "attn_q_norm.weight" : "attn_k_norm.weight")];
+                        double y[DD];
+                        for (int d = 0; d < DD; ++d) y[d] = cv[d] * inv * (part < 2 ? nw[d] : 1.0f);
+                        std::vector<float>& dst = part == 0 ? q : part == 1 ? k : v;
+                        for (int d = 0; d < DD; ++d) {
+                            double r = y[d];
+                            if (part < 2) {
+                                const int half = d / PAIRS, i = d % PAIRS, f = i % HALF;
+                                const double th = (half == 0 ? px : py) * std::pow((double) kTheta, -2.0 * f / (double) PAIRS);
+                                r = i < HALF ? y[d] * std::cos(th) - y[d + HALF] * std::sin(th) : y[d] * std::cos(th) + y[d - HALF] * std::sin(th);
+                            }
+                            dst[((size_t) h * n + t) * DD + d] = round_half((float) r);
+                        }
+                    }
+            }
+            const float oin_lo = we[p + "attn_out.input_min"][0], oin_hi = we[p + "attn_out.input_max"][0];
+            std::vector<float> att((size_t) n * EE);
+            parallel_rows(n, [&](int a, int b) {
+                std::vector<double> s(n);
+                for (int t = a; t < b; ++t)
+                    for (int h = 0; h < HH; ++h) {
+                        const float* qr = q.data() + ((size_t) h * n + t) * DD;
+                        double mx = -1e300;
+                        for (int j = 0; j < n; ++j) {
+                            const float* kr = k.data() + ((size_t) h * n + j) * DD;
+                            double d = 0;
+                            for (int i = 0; i < DD; ++i) d += (double) qr[i] * kr[i];
+                            s[j] = d;
+                            mx = std::max(mx, d);
+                        }
+                        double sum = 0;
+                        for (int j = 0; j < n; ++j) sum += (s[j] = std::exp(s[j] - mx));
+                        for (int i = 0; i < DD; ++i) {
+                            double o = 0;
+                            for (int j = 0; j < n; ++j) o += s[j] * v[((size_t) h * n + j) * DD + i];
+                            att[(size_t) t * EE + h * DD + i] = round_bf16(hclamp((float) (o / sum), oin_lo, oin_hi));
+                        }
+                    }
+            });
+            norm_add_cl(x, matmul(att, we[p + "attn_out.weight"], n, EE, EE), we[p + "attn_post_norm.weight"],
+                        we[p + "attn_out.output_min"][0], we[p + "attn_out.output_max"][0]);
+            const std::vector<float> a2 = rms_cl(x, we[p + "ln2.weight"], we[p + "ffn_gate.input_min"][0], we[p + "ffn_gate.input_max"][0]);
+            const std::vector<float> gt = matmul(a2, we[p + "ffn_gate.weight"], n, EE, FF);
+            const std::vector<float> u = matmul(a2, we[p + "ffn_up.weight"], n, EE, FF);
+            std::vector<float> hm(gt.size());
+            const float glo = we[p + "ffn_gate.output_min"][0], ghi = we[p + "ffn_gate.output_max"][0];
+            const float ulo = we[p + "ffn_up.output_min"][0], uhi = we[p + "ffn_up.output_max"][0];
+            const float dlo = we[p + "ffn_down.input_min"][0], dhi = we[p + "ffn_down.input_max"][0];
+            for (size_t i = 0; i < hm.size(); ++i)
+                hm[i] = round_bf16(hclamp((float) (gelu_tanh(hclamp(gt[i], glo, ghi)) * hclamp(u[i], ulo, uhi)), dlo, dhi));
+            norm_add_cl(x, matmul(hm, we[p + "ffn_down.weight"], n, FF, EE), we[p + "ffn_post_norm.weight"],
+                        we[p + "ffn_down.output_min"][0], we[p + "ffn_down.output_max"][0]);
+            tap["layer_out." + std::to_string(l)] = x;
+        }
+        std::vector<float> pooled((size_t) m * EE);
+        for (int i = 0; i < m; ++i) {
+            std::vector<double> v(EE);
+            double q = 0;
+            for (int c = 0; c < EE; ++c) {
+                double s = 0;
+                for (int p = 0; p < K * K; ++p) s += x[((size_t) i * K * K + p) * EE + c];
+                v[c] = s / (K * K) * std::sqrt((double) EE);
+                q += v[c] * v[c];
+            }
+            const double inv = 1.0 / std::sqrt(q / EE + kEps);
+            for (int c = 0; c < EE; ++c) pooled[(size_t) i * EE + c] = round_bf16((float) (v[c] * inv));
+        }
+        tap["pooled"] = pooled;
+        tap["out"] = matmul(pooled, we["mm.input_projection.weight"], m, EE, PROJ);
+        return tap;
+    };
+
+    basalt::core::FileRange fr;
+    fr.path = path;
+    for (auto [w, h] : {std::pair{48, 48}, std::pair{240, 144}}) {
+        Mmproj mp;
+        std::string err;
+        if (!mp.open(fr, err, "pooled_test")) { std::printf("e4b open: %s\n", err.c_str()); g_fail++; continue; }
+        const int m = (w / P) * (h / P) / (K * K);
+        CudaEncoder gpu;
+        if (!gpu.init(mp, m, err)) { std::printf("e4b init: %s\n", err.c_str()); g_fail++; continue; }
+        const Image img = random_picture(w, h);
+        std::map<std::string, std::vector<float>> d;
+        std::vector<float> od;
+        if (!gpu.encode_padded(img, od, [&](const std::string& n, const float* ptr, size_t k) { d[n].assign(ptr, ptr + k); })) {
+            std::printf("e4b encode: %s\n", gpu.last_error().c_str());
+            g_fail++;
+            continue;
+        }
+        const auto c = ref_e4b(img);
+        const std::string tag = " e4b768 " + std::to_string(w) + "x" + std::to_string(h) + " (" + std::to_string(m) + " cells)";
+        for (const auto& kv : c) {
+            const std::vector<float>& got = kv.first == "out" ? od : d[kv.first];
+            if (got.size() != kv.second.size()) { verdict(kv.first + tag + " (size)", (double) got.size(), (double) kv.second.size()); continue; }
+            const double gate = kv.first == "embed" ? 1e-5 : 3e-2;
+            verdict(kv.first + ", GPU against host" + tag, rel_l2(got.data(), kv.second.data(), got.size()), gate);
+        }
+    }
+    std::remove(path.c_str());
+}
+
 int main() {
     if (cudaFree(nullptr) != cudaSuccess) { std::printf("no CUDA device\n"); return 77; }
     const std::string path = "pool_encoder_parity.gguf";
@@ -647,6 +868,7 @@ int main() {
     check_encoder(fr, 432, 288);    // 9 x 6 cells
     check_pinned_fallback(fr);
     std::remove(path.c_str());
+    check_e4b_clipped();
     bench();
     std::printf("%s\n", g_fail ? "FAILED" : "all ok");
     return g_fail ? 1 : 0;
