@@ -9,6 +9,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <string>
+#include <utility>
 #include <vector>
 
 namespace basalt::audio {
@@ -59,6 +60,7 @@ private:
     MelConfig cfg_;
     std::vector<float> window_;       ///< [frame_length] periodic Hann window
     std::vector<double> filters_;     ///< [n_freq_bins * n_mel_bins] row-major [bin][mel]
+    std::vector<std::pair<int, int>> spans_;   ///< [n_mel_bins] the bins [first, last) a filter weighs: the rest are zero
     std::vector<double> cos_tbl_;     ///< [fft_length / 2] radix-2 twiddle cos
     std::vector<double> sin_tbl_;     ///< [fft_length / 2] radix-2 twiddle sin
     std::vector<int> bitrev_;         ///< [fft_length] bit-reversal permutation

@@ -130,6 +130,15 @@ bool MelExtractor::init(const MelConfig& cfg, std::string& err) {
     cfg_ = cfg;
     build_hann_window(cfg_.frame_length, window_);
     build_htk_mel_filterbank(cfg_, filters_);
+    spans_.assign((size_t) cfg_.n_mel_bins, {0, 0});
+    for (int m = 0; m < cfg_.n_mel_bins; ++m) {
+        auto& [first, last] = spans_[(size_t) m];
+        for (int k = 0; k <= cfg_.fft_length / 2; ++k) {
+            if (filters_[(size_t) k * (size_t) cfg_.n_mel_bins + (size_t) m] == 0.0) continue;
+            if (last == 0) first = k;
+            last = k + 1;
+        }
+    }
     build_fft_tables(cfg_.fft_length, cos_tbl_, sin_tbl_, bitrev_);
     return true;
 }
@@ -206,7 +215,7 @@ bool MelExtractor::extract(const float* samples, size_t n_samples, MelSpectrogra
         float* dst = out.data.data() + (size_t) f * (size_t) n_mel;
         for (int m = 0; m < n_mel; ++m) {
             double acc = 0.0;
-            for (int k = 0; k < n_bins; ++k) {
+            for (int k = spans_[(size_t) m].first; k < spans_[(size_t) m].second; ++k) {
                 acc += mag[(size_t) k] * filters_[(size_t) k * (size_t) n_mel + (size_t) m];
             }
             dst[m] = (float) std::log(acc + mel_floor);
