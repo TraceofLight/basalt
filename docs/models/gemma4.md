@@ -134,7 +134,8 @@ its first token in 70 to 120 ms (the region's copy, the encoder and the prompt).
   per frame (`max_soft_tokens=70`), interleaved with `mm:ss` timestamps (`<|video|>` placeholders wrapped in `<|image>...<image|>`).
 - **Audio (E4B):** accepts OpenAI `input_audio` parts (WAV, FLAC, MP3, OGG and container streams via FFmpeg), splits clips at
   30 s boundaries into `<|audio>` + `<|audio|>` runs + `<audio|>` (up to 750 tokens per chunk), and streams its 12 Conformer
-  layers from page-locked RAM through a borrowed device region (~204 MiB) so it keeps no VRAM at rest.
+  layers from page-locked RAM through a borrowed device region (~204 MiB) so it keeps no VRAM at rest. `--audio-resident`
+  (config `audio-resident`) keeps the 589 MiB of weights on the card instead.
 
 ## Speed
 

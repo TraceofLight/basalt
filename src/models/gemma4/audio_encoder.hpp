@@ -14,7 +14,8 @@
 namespace basalt::models::gemma4 {
 
 /// Staged once in page-locked RAM when the pack carries `audio/mmproj`; holds zero VRAM at rest and borrows its device
-/// arena from the model's lender while encoding audio, releasing it back on `release()`.
+/// arena from the model's lender while encoding audio, releasing it back on `release()`. `resident` (--audio-resident)
+/// keeps the weights on the card instead: a request borrows the work buffers alone.
 class AudioEncoder {
 public:
     AudioEncoder();
@@ -22,7 +23,7 @@ public:
     AudioEncoder(const AudioEncoder&) = delete;
     AudioEncoder& operator=(const AudioEncoder&) = delete;
 
-    bool stage(const core::FileRange& section, int n_embd, std::string& err);
+    bool stage(const core::FileRange& section, int n_embd, bool resident, std::string& err);
     bool staged() const { return enc_ != nullptr; }
     void set_lender(vision::RegionLender lender) { lender_ = std::move(lender); }
     size_t weights_bytes() const;

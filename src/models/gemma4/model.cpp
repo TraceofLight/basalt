@@ -474,16 +474,20 @@ model::Result Gemma4Model::plan(const model::LoadRequest& req, core::LoadPlan& r
                           (double) vis_.weights_bytes() / (double) kGiB, (double) vision_modules / (double) kMiB,
                           (double) region / (double) kGiB, (double) lent / (double) kGiB);
         if (!pack_.audio.empty() && pack_.audio.bytes > 0) {
-            if (!aud_.stage(pack_.audio, g.n_embd, err)) return fail("audio: " + err);
+            if (!aud_.stage(pack_.audio, g.n_embd, req.audio_resident, err)) return fail("audio: " + err);
             const uint64_t areg = aud_.region_bytes();
             if (areg > lent) vision_room = std::max(vision_room, areg - lent);
             aud_.set_lender({[this](uint64_t bytes, std::string& e) { return lend_room(bytes, e); }, [this] { refill(); }});
-            basalt::log::info("basalt gemma4", "audio encoder: %.2f GiB staged in page-locked RAM, a request's audio takes %.2f GiB "
+            basalt::log::info("basalt gemma4", "audio encoder: %.2f GiB %s, a request's audio takes %.2f GiB "
                               "of the card while encoded, lent by the prompt path's buffers (%.2f GiB)",
-                              (double) aud_.weights_bytes() / (double) kGiB, (double) areg / (double) kGiB,
+                              (double) aud_.weights_bytes() / (double) kGiB,
+                              req.audio_resident ? "kept on the card" : "staged in page-locked RAM", (double) areg / (double) kGiB,
                               (double) lent / (double) kGiB);
         }
     }
+
+    if (req.audio_resident && !aud_.staged())
+        basalt::log::warn("basalt gemma4", "--audio-resident off: it needs --vision and a pack with an audio encoder");
 
     // the context: what the weights leave, less the card's spare
     if (want < 1024 || (g.context_length > 0 && want > g.context_length))
@@ -705,7 +709,8 @@ void plan_memory(const model::MemoryAsk& ask, model::MemoryPlan& p) {
     c.workspace = shared;
     c.kv_full = conv;
     c.kv_per_token = full_position_bytes(g, kv);
-    const uint64_t free_b = c.free > c.weights ? c.free - c.weights : 0;
+    if (req.vision && req.audio_resident && !pack.audio.empty()) c.vision = core::cuda_malloc_bytes(pack.audio.bytes);
+    const uint64_t free_b = c.free > c.weights + c.vision ? c.free - c.weights - c.vision : 0;
     const core::KvFloorShape shape = kv_floor_shape(pack, kv, drafter, want, (int) n_sess, core::vmm::supported() ? core::vmm::granularity() : 0);
     if (want < 1024 || (g.context_length > 0 && want > g.context_length)) {
         p.why = "--max-context " + std::to_string(want) + " is outside 1,024 .. " + std::to_string(g.context_length);

@@ -58,7 +58,7 @@ struct CudaAudioEncoder::Impl {
     int E = 0, F = 0, H = 0, D = 0, K = 0, R = 0, O = 0, P = 0;
     int max_f = 0, max_t = 0;
 
-    // Host weight image (global weights + 12 layers streamed through 2 device slots)
+    // Host weight image (global weights + 12 layers streamed through 2 device slots; hold: all of it on the card instead)
     uint8_t* image = nullptr;
     size_t wbytes = 0, o_layers = 0, layer_bytes = 0;
     bool image_pinned = false;
@@ -72,12 +72,13 @@ struct CudaAudioEncoder::Impl {
     cudaEvent_t copied[2] = {}, done[2] = {};
     cublasHandle_t blas = nullptr;
     void* own = nullptr;
+    void* held = nullptr;   ///< hold: the whole weight image on the card
     uint8_t* arena = nullptr;
     size_t arena_sz = 0;
 
     float *c0w = nullptr, *c0n = nullptr, *c1w = nullptr, *c1n = nullptr, *outb = nullptr;
     __nv_bfloat16 *winp = nullptr, *wout = nullptr, *wmm = nullptr, *pos_emb = nullptr;
-    Layer L[2] = {};
+    std::vector<Layer> L;   ///< the two streamed slots, or every layer when held
 
     // Work buffers inside arena
     float *d_mel = nullptr, *d_c0 = nullptr, *d_x = nullptr, *d_g = nullptr, *d_rel = nullptr, *d_glu = nullptr, *d_out = nullptr;
@@ -115,6 +116,7 @@ struct CudaAudioEncoder::Impl {
         if (device >= 0) {
             const basalt::core::OnDevice od(device);
             if (own) { (void) cudaFree(own); own = nullptr; }
+            if (held) { (void) cudaFree(held); held = nullptr; }
             for (int i = 0; i < 2; ++i) {
                 if (copied[i]) { (void) cudaEventDestroy(copied[i]); copied[i] = nullptr; }
                 if (done[i]) { (void) cudaEventDestroy(done[i]); done[i] = nullptr; }
@@ -128,7 +130,7 @@ struct CudaAudioEncoder::Impl {
     }
 
     size_t dev_weights() const {
-        return o_layers + (size_t) std::min(hp.layers, 2) * layer_bytes;
+        return held ? 0 : o_layers + (size_t) std::min(hp.layers, 2) * layer_bytes;
     }
 
     struct Work {
@@ -353,8 +355,28 @@ struct CudaAudioEncoder::Impl {
         return true;
     }
 
+    bool hold(std::string& e) {
+        if (!image || !stream) { e = "audio encoder not staged/created"; return false; }
+        const basalt::core::OnDevice od(device);
+        if (cudaMalloc(&held, wbytes) != cudaSuccess) {
+            (void) cudaGetLastError();
+            held = nullptr;
+            e = "no device memory to keep the audio encoder on the card (" + std::to_string(wbytes >> 20) + " MiB)";
+            return false;
+        }
+        if (cudaMemcpyAsync(held, image, wbytes, cudaMemcpyHostToDevice, stream) != cudaSuccess ||
+            cudaStreamSynchronize(stream) != cudaSuccess) {
+            e = "failed copying the audio weights to the card";
+            return false;
+        }
+        const size_t n = wbytes;
+        release_image();
+        wbytes = n;
+        return true;
+    }
+
     bool attach(void* base, size_t bytes, int mf, std::string& e) {
-        if (!image || !stream || !blas) { e = "audio encoder not staged/created"; return false; }
+        if ((!image && !held) || !stream || !blas) { e = "audio encoder not staged/created"; return false; }
         const Work w = work(mf);
         const size_t need = dev_weights() + w.total();
         if (!base || bytes < need) { e = "audio encoder arena too small"; return false; }
@@ -364,7 +386,8 @@ struct CudaAudioEncoder::Impl {
         max_f = mf;
         max_t = ((mf + 1) / 2 + 1) / 2;
 
-        auto at = [&](size_t off) { return arena + off; };
+        uint8_t* const weights = held ? (uint8_t*) held : arena;
+        auto at = [&](size_t off) { return weights + off; };
         c0w = (float*) at(o_c0w);
         c0n = (float*) at(o_c0n);
         c1w = (float*) at(o_c1w);
@@ -375,10 +398,11 @@ struct CudaAudioEncoder::Impl {
         wmm = (__nv_bfloat16*) at(o_mm);
         pos_emb = (__nv_bfloat16*) at(o_pos);
 
-        for (int sl = 0; sl < std::min(hp.layers, 2); ++sl) {
+        L.assign((size_t) (held ? hp.layers : std::min(hp.layers, 2)), {});
+        for (int sl = 0; sl < (int) L.size(); ++sl) {
             LayerOff o = LO[0];
             const size_t shift = (size_t) sl * layer_bytes;
-            auto ptr = [&](size_t off) { return arena + off + shift; };
+            auto ptr = [&](size_t off) { return weights + off + shift; };
             Layer& y = L[sl];
             y.ff1_pre = (float*) ptr(o.ff1_pre); y.ff1_post = (float*) ptr(o.ff1_post);
             y.attn_pre = (float*) ptr(o.attn_pre); y.attn_post = (float*) ptr(o.attn_post);
@@ -394,7 +418,7 @@ struct CudaAudioEncoder::Impl {
         }
 
         size_t cur = dev_weights();
-        auto next = [&](size_t n) { uint8_t* p = at(cur); cur += n; return p; };
+        auto next = [&](size_t n) { uint8_t* p = arena + cur; cur += n; return p; };
         d_mel = (float*) next(w.mel);
         d_c0 = (float*) next(w.c0);
         d_x = (float*) next(w.x);
@@ -408,18 +432,18 @@ struct CudaAudioEncoder::Impl {
             e = "cublasSetWorkspace failed";
             return false;
         }
-        if (cudaMemcpyAsync(arena, image, o_layers, cudaMemcpyHostToDevice, stream) != cudaSuccess ||
-            cudaStreamSynchronize(stream) != cudaSuccess) {
+        if (!held && (cudaMemcpyAsync(arena, image, o_layers, cudaMemcpyHostToDevice, stream) != cudaSuccess ||
+                      cudaStreamSynchronize(stream) != cudaSuccess)) {
             e = "failed copying audio global weights to device";
             return false;
         }
         return true;
     }
 
-    bool init(const AudioProjector& ap, int mf, std::string& e) {
+    bool init(const AudioProjector& ap, int mf, bool keep, std::string& e) {
         destroy();
         if (!stage(ap, true, e)) return false;
-        if (!create(e)) { release_image(); return false; }
+        if (!create(e) || (keep && !hold(e))) { release_image(); return false; }
         const basalt::core::OnDevice od(device);
         const size_t bytes = arena_bytes(mf);
         if (cudaMalloc(&own, bytes) != cudaSuccess) {
@@ -470,6 +494,7 @@ struct CudaAudioEncoder::Impl {
         };
 
         auto issue = [&](int l) -> bool {
+            if (held) return true;
             const int sl = l & 1;
             if (cudaStreamWaitEvent(copy_stream, done[sl], 0) != cudaSuccess ||
                 cudaMemcpyAsync(L[sl].ff1_pre, image + o_layers + (size_t) l * layer_bytes, layer_bytes, cudaMemcpyHostToDevice, copy_stream) != cudaSuccess ||
@@ -495,7 +520,7 @@ struct CudaAudioEncoder::Impl {
 
         // 2. 12 Conformer Layers
         for (int l = 0; l < hp.layers; ++l) {
-            const Layer& y = L[l & 1];
+            const Layer& y = L[(size_t) (held ? l : l & 1)];
             const LayerClamps& c = clamps[l];
             if (cudaStreamWaitEvent(stream, copied[l & 1], 0) != cudaSuccess) {
                 fail("audio stream wait failed");
@@ -564,14 +589,15 @@ CudaAudioEncoder::~CudaAudioEncoder() = default;
 
 bool CudaAudioEncoder::stage(const AudioProjector& ap, bool pinned, std::string& err) { return impl_->stage(ap, pinned, err); }
 bool CudaAudioEncoder::create(std::string& err) { return impl_->create(err); }
+bool CudaAudioEncoder::hold(std::string& err) { return impl_->hold(err); }
 size_t CudaAudioEncoder::weights_bytes() const { return impl_->wbytes; }
 size_t CudaAudioEncoder::arena_bytes(int max_frames) const { return impl_->arena_bytes(max_frames); }
 bool CudaAudioEncoder::attach(void* base, size_t bytes, int max_frames, std::string& err) {
     return impl_->attach(base, bytes, max_frames, err);
 }
 void CudaAudioEncoder::detach() { impl_->detach(); }
-bool CudaAudioEncoder::init(const AudioProjector& ap, int max_frames, std::string& err) {
-    return impl_->init(ap, max_frames, err);
+bool CudaAudioEncoder::init(const AudioProjector& ap, int max_frames, bool hold, std::string& err) {
+    return impl_->init(ap, max_frames, hold, err);
 }
 bool CudaAudioEncoder::encode_mel(const float* mel, int n_frames, std::vector<float>& out, int& n_tokens, const TapFn& tap) {
     return impl_->encode_mel(mel, n_frames, out, n_tokens, tap);

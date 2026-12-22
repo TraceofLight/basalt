@@ -15,7 +15,7 @@ AudioEncoder::~AudioEncoder() { release(); }
 size_t AudioEncoder::weights_bytes() const { return enc_ ? enc_->weights_bytes() : 0; }
 size_t AudioEncoder::region_bytes() const { return enc_ ? enc_->arena_bytes(max_frames_) : 0; }
 
-bool AudioEncoder::stage(const core::FileRange& section, int n_embd, std::string& err) {
+bool AudioEncoder::stage(const core::FileRange& section, int n_embd, bool resident, std::string& err) {
     if (section.empty() || section.bytes == 0) { err = "pack has no audio/mmproj section"; return false; }
     audio::AudioProjector ap;
     auto e = std::make_unique<audio::CudaAudioEncoder>();
@@ -24,6 +24,7 @@ bool AudioEncoder::stage(const core::FileRange& section, int n_embd, std::string
     max_frames_ = audio::compute_mel_frame_count(ap.hp().mel.max_chunk_samples, ap.hp().mel);
     if (max_frames_ < 1) max_frames_ = 2999;
     ap.release();
+    if (resident && !e->hold(err)) return false;
     enc_ = std::move(e);
     return true;
 }

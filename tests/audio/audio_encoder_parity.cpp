@@ -1,6 +1,6 @@
 // tests/audio/audio_encoder_parity.cpp - Gemma 4 CUDA audio encoder parity driver on real .basalt pack.
 //
-//   audio_encoder_parity <model.basalt> [--dump DIR] [--layers] [--reps N] <wav>...
+//   audio_encoder_parity <model.basalt> [--dump DIR] [--layers] [--hold] [--reps N] <wav>...
 #include "basalt/audio/amproj.hpp"
 #include "basalt/audio/decode.hpp"
 #include "basalt/audio/encoder_cuda.hpp"
@@ -43,18 +43,19 @@ bool write_bytes(const std::string& path, const void* p, size_t n) {
 int main(int argc, char** argv) {
     std::string model, dump;
     int reps = 3, fail = 0;
-    bool dump_layers = false;
+    bool dump_layers = false, hold = false;
     std::vector<std::string> files;
     for (int i = 1; i < argc; ++i) {
         const std::string a = argv[i];
         if (a == "--dump" && i + 1 < argc) dump = argv[++i];
         else if (a == "--reps" && i + 1 < argc) reps = std::max(1, std::atoi(argv[++i]));
         else if (a == "--layers") dump_layers = true;
+        else if (a == "--hold") hold = true;
         else if (model.empty()) model = a;
         else files.push_back(a);
     }
     if (model.empty() || files.empty()) {
-        std::fprintf(stderr, "usage: audio_encoder_parity <model.basalt> [--dump DIR] [--layers] [--reps N] <audio>...\n");
+        std::fprintf(stderr, "usage: audio_encoder_parity <model.basalt> [--dump DIR] [--layers] [--hold] [--reps N] <audio>...\n");
         return 2;
     }
 
@@ -71,7 +72,7 @@ int main(int argc, char** argv) {
     }
     const int max_frames = 2999;  // 30s at 16kHz
     audio::CudaAudioEncoder enc;
-    if (!enc.init(ap, max_frames, err)) {
+    if (!enc.init(ap, max_frames, hold, err)) {
         std::printf("audio cuda init: %s\n", err.c_str());
         return 2;
     }

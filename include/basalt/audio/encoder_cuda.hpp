@@ -23,12 +23,15 @@ public:
     /// Stages weights from `ap` into host memory (page-locked when `pinned` is true) so layers stream through 2 slots.
     bool stage(const AudioProjector& ap, bool pinned, std::string& err);
     bool create(std::string& err);
+    /// Keeps every layer on the card from here on (weights_bytes() of it) and frees the host copy: an encode copies no
+    /// weights and the arena holds the work buffers alone. After `create`, before `attach`.
+    bool hold(std::string& err);
     size_t weights_bytes() const;
     size_t arena_bytes(int max_frames) const;
     bool attach(void* base, size_t bytes, int max_frames, std::string& err);
     void detach();
-    /// Convenience: stage + create + allocate own arena for up to `max_frames` log-mel frames (e.g. 2999 for 30s).
-    bool init(const AudioProjector& ap, int max_frames, std::string& err);
+    /// Convenience: stage + create (+ `hold`) + allocate own arena for up to `max_frames` log-mel frames (e.g. 2999 for 30s).
+    bool init(const AudioProjector& ap, int max_frames, bool hold, std::string& err);
 
     /// Encodes `mel` [n_frames][128] float32 log-mel into `out` [n_tokens][proj] float32.
     bool encode_mel(const float* mel, int n_frames, std::vector<float>& out, int& n_tokens, const TapFn& tap = {});
