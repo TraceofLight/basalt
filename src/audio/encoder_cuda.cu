@@ -55,7 +55,7 @@ struct CudaAudioEncoder::Impl {
     };
 
     AudioHparams hp{};
-    int E = 1024, F = 4096, H = 8, D = 128, K = 5, R = 13, O = 1536, P = 2560;
+    int E = 0, F = 0, H = 0, D = 0, K = 0, R = 0, O = 0, P = 0;
     int max_f = 0, max_t = 0;
 
     // Host weight image (global weights + 12 layers streamed through 2 device slots)
@@ -540,7 +540,7 @@ struct CudaAudioEncoder::Impl {
             if (!host_tap("layer_out." + std::to_string(l), d_x, (size_t) T * E)) return false;
         }
 
-        // 3. Output projection (1024 -> 1536 + bias) + embed_audio (unweighted RMSNorm + 1536 -> 2560)
+        // 3. Output projection (E -> O + bias) + embed_audio (unweighted RMSNorm + O -> P)
         launch_audio_to_bf16(d_x, d_act, (size_t) T * E, stream);
         if (!gemm_bf16(d_act, wout, d_g, T, O, E)) return false;
         launch_audio_bias_rmsnorm_1536(d_g, outb, d_act, T, hp.eps, stream);
