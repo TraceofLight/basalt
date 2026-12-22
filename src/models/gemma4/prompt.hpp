@@ -49,11 +49,12 @@ public:
     cudaStream_t beside_stream() const { return beside_; }
     /// One picture: its `rows` (at most kChunk) embedding rows (host [rows][n_embd]) at positions pos0.., as chunk() reads
     /// tokens but the rows as they are and the window layers' attention both ways among them.
-    void picture(const float* emb, int rows, int64_t pos0, const std::vector<SegKv>& caches, cudaStream_t st);
+    void picture(const float* emb, int rows, int64_t pos0, bool span, const std::vector<SegKv>& caches, cudaStream_t st);
 
 private:
     // positions pos0.. (and the tokens, when given) to the card
     void stage(const int32_t* tokens, int rows, int64_t pos0, cudaStream_t st);
+    void stage_pad(int32_t token, int rows, int64_t pos0, cudaStream_t st);
     // the layers over the chunk's rows in x_, the positions staged
     void layers(int rows, int64_t pos0, bool span, const std::vector<SegKv>& caches, cudaStream_t st, bool paced = false);
     // the per-layer embeddings: every layer's input for the chunk's rows, and layer l's gate and projection into mlp_

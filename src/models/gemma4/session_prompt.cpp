@@ -95,7 +95,7 @@ model::Result Session::prefill_embeddings(const float* rows, int n_rows, int64_t
         ~End() { p.end(); }
     } end{sh_->prompt};
     try {
-        sh_->prompt.picture(rows, n_rows, pos, caches_, stream_);
+        sh_->prompt.picture(rows, n_rows, pos, g_.bidir_vision, caches_, stream_);
     } catch (const std::exception& e) {
         return {model::Status::Error, std::string("gemma4: the picture: ") + e.what()};
     }

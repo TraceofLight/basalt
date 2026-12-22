@@ -244,11 +244,24 @@ void PromptPath::chunk(const int32_t* tokens, int rows, int64_t pos0, const std:
     layers(rows, pos0, false, caches, st, paced);
 }
 
-void PromptPath::picture(const float* emb, int rows, int64_t pos0, const std::vector<SegKv>& caches, cudaStream_t st) {
-    if (m_->geo().n_ple > 0) throw std::runtime_error("the engine runs pictures without per-layer embeddings");
-    stage(nullptr, rows, pos0, st);
-    cudaMemcpyAsync(x_, emb, (size_t) rows * m_->geo().n_embd * sizeof(float), cudaMemcpyHostToDevice, st);
-    layers(rows, pos0, true, caches, st);
+void PromptPath::stage_pad(int32_t token, int rows, int64_t pos0, cudaStream_t st) {
+    cudaEventSynchronize(staged_);
+    for (int i = 0; i < rows; ++i) {
+        io_h_[i] = token;
+        io_h_[kChunk + i] = (int32_t) (pos0 + i);
+    }
+    cudaMemcpyAsync(io_, io_h_, (size_t) rows * 4, cudaMemcpyHostToDevice, st);
+    cudaMemcpyAsync(io_ + kChunk, io_h_ + kChunk, (size_t) rows * 4, cudaMemcpyHostToDevice, st);
+    cudaEventRecord(staged_, st);
+}
+
+void PromptPath::picture(const float* emb, int rows, int64_t pos0, bool span, const std::vector<SegKv>& caches, cudaStream_t st) {
+    const Geometry& g = m_->geo();
+    if (g.n_ple > 0) stage_pad(g.pad_token, rows, pos0, st);
+    else stage(nullptr, rows, pos0, st);
+    cudaMemcpyAsync(x_, emb, (size_t) rows * g.n_embd * sizeof(float), cudaMemcpyHostToDevice, st);
+    if (g.n_ple > 0) ple_inputs(rows, st);
+    layers(rows, pos0, span, caches, st);
 }
 
 // The per-layer embeddings' inputs of every layer for the chunk's rows (x_ their scaled token embeddings, io_ their tokens).

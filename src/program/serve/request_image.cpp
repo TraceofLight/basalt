@@ -12,7 +12,7 @@ Flow Request::begin_quality_gate(const std::string& base, const std::string& out
     ppl = &PplGate::get();
     const bool begun = req_score >= 0 ? ppl->begin_stream(ids.data(), n, req_score, req_score_top, runtime_.n_vocab, pe2)
                                       : ppl->begin(req_ppl, ids.data(), n, runtime_.n_vocab, pe2);
-    if (geni || !begun) {
+    if ((geni && req_score < 0) || !begun) {
         std::printf("ERR %s\n", geni ? "ppl: text only" : pe2.c_str());
         ppl = nullptr;
         return Flow::next;
