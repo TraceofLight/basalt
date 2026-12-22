@@ -1,6 +1,6 @@
 """Tests for checkpoint_gemma4.py on a tiny E4B-shaped checkpoint: the per-layer embeddings (PLE), the layers that read an
-earlier layer's keys and values (num_kv_shared_layers) and their owners in the meta, the vision tower the engine does not
-run left out, and the assistant drafter with an ordered (centroid) head drafted over its whole tied head.
+earlier layer's keys and values (num_kv_shared_layers) and their owners in the meta, the E4B clipped-linear vision tower with
+standardize=False, and the assistant drafter with an ordered (centroid) head drafted over its whole tied head.
 
     python3 tools/convert/test_checkpoint_gemma4_e4b.py
     python3 -m unittest discover -s tools/convert -p 'test_checkpoint_gemma4_e4b.py'"""
@@ -22,6 +22,7 @@ import checkpoint_gemma4 as G  # noqa: E402
 import checkpoint_qwen35 as Q  # noqa: E402
 import model_sections as S  # noqa: E402
 from checkpoint_gemma4_config import kv_sources  # noqa: E402
+from gguf_reader import GGUFFile  # noqa: E402
 from test_checkpoint import write_safetensors  # noqa: E402
 
 rng = np.random.default_rng(11)
@@ -235,20 +236,164 @@ class E4bMeta(unittest.TestCase):
             self.assertNotIn(k, kv)
 
 
+def write_e4b_vision(d: Path, n_layers: int = 2, clamp_overrides: dict | None = None,
+                     drop_keys: set[str] | None = None, extra_tensors: dict | None = None,
+                     vision_cfg: dict | None = None) -> dict:
+    VH, VHEADS, VHD, VFF, PATCH, POOL, TABLE, TEXT_H = 8, 2, 4, 12, 2, 3, 5, 16
+    V = G.VISION
+    T = Tensors()
+    drop_keys = drop_keys or set()
+    clamp_overrides = clamp_overrides or {}
+
+    def add_scalar(name: str, val: float):
+        if name in drop_keys:
+            return
+        arr = np.array(val, dtype=np.float32)
+        b16 = (arr.view(np.uint32) & np.uint32(0xFFFF0000)).view(np.float32)
+        T.v[name] = b16
+        T.t[name] = ("BF16", (), (b16.view(np.uint32) >> 16).astype("<u2").tobytes())
+
+    T.add(V + "patch_embedder.input_proj.weight", (VH, 3 * PATCH * PATCH))
+    T.add(V + "patch_embedder.position_embedding_table", (2, TABLE, VH))
+    T.add("model.embed_vision.embedding_projection.weight", (TEXT_H, VH))
+    T.add("model.language_model.norm.weight", (TEXT_H,))
+    for l in range(n_layers):
+        B = f"{V}encoder.layers.{l}."
+        for norm in ("input_layernorm", "post_attention_layernorm", "pre_feedforward_layernorm", "post_feedforward_layernorm"):
+            T.add(B + norm + ".weight", (VH,))
+        T.add(B + "self_attn.q_norm.weight", (VHD,))
+        T.add(B + "self_attn.k_norm.weight", (VHD,))
+        for proj in ("self_attn.q_proj", "self_attn.k_proj", "self_attn.v_proj", "self_attn.o_proj"):
+            T.add(B + proj + ".linear.weight", (VH, VH))
+        T.add(B + "mlp.gate_proj.linear.weight", (VFF, VH))
+        T.add(B + "mlp.up_proj.linear.weight", (VFF, VH))
+        T.add(B + "mlp.down_proj.linear.weight", (VH, VFF))
+        qkv_in = (-6.0 - l, 6.0 + l)
+        gu_in = (-2.5 - l, 2.5 + l)
+        for idx, (hf_name, _) in enumerate(G.VISION_CLAMP_LINEARS):
+            if hf_name in ("self_attn.q_proj", "self_attn.k_proj", "self_attn.v_proj"):
+                imin, imax = qkv_in
+            elif hf_name in ("mlp.gate_proj", "mlp.up_proj"):
+                imin, imax = gu_in
+            else:
+                imin, imax = (-4.0 - l - idx, 4.0 + l + idx)
+            defaults = {"input_min": imin, "input_max": imax,
+                        "output_min": -10.0 - l - idx, "output_max": 10.0 + l + idx}
+            for b, val in defaults.items():
+                key = f"{B}{hf_name}.{b}"
+                add_scalar(key, clamp_overrides.get(key, val))
+    for k, sh in (extra_tensors or {}).items():
+        T.add(k, sh)
+    write_safetensors(d / "model-00001-of-00001.safetensors", T.t)
+    vc = {"model_type": "gemma4_vision", "hidden_activation": "gelu_pytorch_tanh", "attention_bias": False,
+          "use_clipped_linears": True, "standardize": False, "hidden_size": VH, "patch_size": PATCH,
+          "pooling_kernel_size": POOL, "num_attention_heads": VHEADS, "head_dim": VHD, "intermediate_size": VFF,
+          "num_hidden_layers": n_layers, "rms_norm_eps": 1e-6, "position_embedding_size": TABLE,
+          "default_output_length": 280, "rope_parameters": {"rope_theta": 100.0, "rope_type": "default"}}
+    vc.update(vision_cfg or {})
+    (d / "config.json").write_text(json.dumps({"model_type": "gemma4", "vision_config": vc,
+                                               "text_config": {"model_type": "gemma4_text", "hidden_size": TEXT_H}}))
+    (d / "processor_config.json").write_text(json.dumps({"image_processor": {
+        "patch_size": PATCH, "pooling_kernel_size": POOL, "do_normalize": False, "image_mean": [0.0] * 3,
+        "image_std": [1.0] * 3, "max_soft_tokens": 280}}))
+    return T.v
+
+
 class E4bVision(unittest.TestCase):
-    def runs(self, vc: dict) -> bool:
+    def runs(self, vc: dict) -> tuple[bool, bool]:
         from test_checkpoint_gemma4 import Fixture
         with tempfile.TemporaryDirectory() as tmp:
             Fixture(Path(tmp), vision_cfg=vc)
             ck = C.Checkpoint(Path(tmp))
             return G.has_vision(ck), G.runs_vision(ck)
 
-    def test_the_e4b_tower_stays_out(self):
+    def test_the_e4b_tower_goes_in(self):
         self.assertEqual(self.runs({"hidden_size": 768, "num_attention_heads": 12, "head_dim": 64,
-                                    "use_clipped_linears": True, "standardize": False}), (True, False))
+                                    "use_clipped_linears": True, "standardize": False}), (True, True))
 
     def test_the_31b_tower_goes_in(self):
         self.assertEqual(self.runs({"hidden_size": 1152, "num_attention_heads": 16, "head_dim": 72}), (True, True))
+
+    def test_an_unsupported_tower_stays_out(self):
+        self.assertEqual(self.runs({"hidden_size": 512, "num_attention_heads": 8, "head_dim": 64}), (True, False))
+
+    def test_clipped_linears_and_identity_standardize(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            d = Path(tmp)
+            vals = write_e4b_vision(d, n_layers=2)
+            ck = C.Checkpoint(d)
+            out = d / "mmproj.gguf"
+            G.mmproj(ck, out, "TinyE4B")
+            g = GGUFFile(out)
+            raw = out.read_bytes()
+            t = {x.name: x for x in g.tensors}
+
+            def f32_vals(name):
+                x = t[name]
+                self.assertEqual(x.type_name, "F32", name)
+                at = g.data_start + x.offset
+                return np.frombuffer(raw[at:at + 4 * x.elements], "<f4")
+
+            # 1 patch + 2 global + 2 identity std + 2 * (13 block + 28 clamp) = 87 tensors
+            self.assertEqual(len(t), 1 + 2 + 2 + 2 * (13 + 28))
+            self.assertEqual(t["v.std_bias"].shape, [8])
+            self.assertEqual(t["v.std_scale"].shape, [8])
+            np.testing.assert_array_equal(f32_vals("v.std_bias"), np.zeros(8, dtype=np.float32))
+            np.testing.assert_array_equal(f32_vals("v.std_scale"), np.ones(8, dtype=np.float32))
+
+            clamp_count = 0
+            for l in range(2):
+                for hf_name, gguf_name in G.VISION_CLAMP_LINEARS:
+                    for b in G.CLAMP_BOUNDS:
+                        gname = f"v.blk.{l}.{gguf_name}.{b}"
+                        src_name = f"{G.VISION}encoder.layers.{l}.{hf_name}.{b}"
+                        self.assertIn(gname, t)
+                        self.assertEqual(t[gname].shape, [1])
+                        np.testing.assert_array_equal(f32_vals(gname), np.array([float(vals[src_name])], "<f4"))
+                        clamp_count += 1
+            self.assertEqual(clamp_count, 56)
+
+            note = G._vision_source_note(ck.config["vision_config"])
+            self.assertIn("clamp", note)
+            self.assertIn("std_bias/v.std_scale", note)
+
+    def test_missing_clamp_is_refused(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            d = Path(tmp)
+            missing = G.VISION + "encoder.layers.1.mlp.down_proj.output_max"
+            write_e4b_vision(d, n_layers=2, drop_keys={missing})
+            with self.assertRaisesRegex(S.ConvertError, "use_clipped_linears.*output_max"):
+                G.mmproj(C.Checkpoint(d), d / "mmproj.gguf", "TinyE4B")
+
+    def test_mismatched_qkv_or_gate_up_input_clamps_are_refused(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            d = Path(tmp)
+            write_e4b_vision(d, n_layers=1, clamp_overrides={
+                G.VISION + "encoder.layers.0.self_attn.k_proj.input_max": 99.0})
+            with self.assertRaisesRegex(S.ConvertError, "q/k/v input clamp bounds differ"):
+                G.mmproj(C.Checkpoint(d), d / "mmproj.gguf", "TinyE4B")
+
+        with tempfile.TemporaryDirectory() as tmp:
+            d = Path(tmp)
+            write_e4b_vision(d, n_layers=1, clamp_overrides={
+                G.VISION + "encoder.layers.0.mlp.up_proj.input_min": -99.0})
+            with self.assertRaisesRegex(S.ConvertError, "gate/up input clamp bounds differ"):
+                G.mmproj(C.Checkpoint(d), d / "mmproj.gguf", "TinyE4B")
+
+    def test_inverted_clamp_and_unexpected_std_are_refused(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            d = Path(tmp)
+            write_e4b_vision(d, n_layers=1, clamp_overrides={
+                G.VISION + "encoder.layers.0.self_attn.o_proj.output_min": 50.0,
+                G.VISION + "encoder.layers.0.self_attn.o_proj.output_max": 10.0})
+            with self.assertRaisesRegex(S.ConvertError, "inverted clamp bounds"):
+                G.mmproj(C.Checkpoint(d), d / "mmproj.gguf", "TinyE4B")
+
+        with tempfile.TemporaryDirectory() as tmp:
+            d = Path(tmp)
+            write_e4b_vision(d, n_layers=1, extra_tensors={G.VISION + "std_bias": (8,)})
+            with self.assertRaisesRegex(S.ConvertError, "no pack counterpart.*std_bias"):
+                G.mmproj(C.Checkpoint(d), d / "mmproj.gguf", "TinyE4B")
 
 
 class E4bDrafter(unittest.TestCase):

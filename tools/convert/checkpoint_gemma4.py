@@ -23,8 +23,9 @@ routed experts) straight from the official BF16 checkpoint, for tools/convert/co
                         and each layer's inp_gate and proj F8_E4M3 with a scale per matrix, the norms F32.
   vision/mmproj       the vision tower as llama.cpp's clip GGUF (projector gemma4v): the patch embedding as the F32
                         convolution [out][channel][row][column], the column and row position tables F32, the products
-                        BF16 as stored, the norms and the standardisation F32, the embedding projection as
-                        mm.input_projection.weight
+                        BF16 as stored, the norms and the standardisation F32 (identity zeros/ones when
+                        standardize=False), F32 scalar clamp bounds when use_clipped_linears=True, the embedding
+                        projection as mm.input_projection.weight
   tokenizer/*, meta   the vocabulary respelled for the engine's BPE (the SentencePiece space mark as a space, the byte
                         fallback tokens as type 6), the chat template and the geometry from config.json
 
@@ -794,11 +795,23 @@ VISION_BLOCK = {
     "mlp.up_proj.linear.weight": ("ffn_up.weight", "BF16"),
     "mlp.down_proj.linear.weight": ("ffn_down.weight", "BF16"),
 }
+CLAMP_BOUNDS = ("input_min", "input_max", "output_min", "output_max")
+VISION_CLAMP_LINEARS = (
+    ("self_attn.q_proj", "attn_q"),
+    ("self_attn.k_proj", "attn_k"),
+    ("self_attn.v_proj", "attn_v"),
+    ("self_attn.o_proj", "attn_out"),
+    ("mlp.gate_proj", "ffn_gate"),
+    ("mlp.up_proj", "ffn_up"),
+    ("mlp.down_proj", "ffn_down"),
+)
 VISION_GLOBAL = {
     VISION + "patch_embedder.position_embedding_table": ("v.position_embd.weight", "F32"),   # [2][size][hidden]: columns, then rows
+    "model.embed_vision.embedding_projection.weight": ("mm.input_projection.weight", "BF16"),
+}
+VISION_STD = {
     VISION + "std_bias": ("v.std_bias", "F32"),
     VISION + "std_scale": ("v.std_scale", "F32"),
-    "model.embed_vision.embedding_projection.weight": ("mm.input_projection.weight", "BF16"),
 }
 
 
@@ -806,25 +819,71 @@ def has_vision(ck: C.Checkpoint) -> bool:
     return bool(ck.config.get("vision_config")) and VISION + "patch_embedder.input_proj.weight" in ck.t
 
 
-# the tower src/vision/encoder_cuda.cu runs (hidden size, heads, head width); the E4B's (768, 12, 64) it does not
-ENGINE_TOWER = (1152, 16, 72)
+# vision towers the engine runs: (hidden size, heads, head width)
+ENGINE_TOWERS = frozenset({(1152, 16, 72), (768, 12, 64)})
 
 
 def runs_vision(ck: C.Checkpoint) -> bool:
     """The checkpoint has a vision tower the engine's encoder runs; any other is left out of the pack."""
     vc = ck.config.get("vision_config") or {}
-    return has_vision(ck) and (vc.get("hidden_size"), vc.get("num_attention_heads"), vc.get("head_dim")) == ENGINE_TOWER
+    return has_vision(ck) and (vc.get("hidden_size"), vc.get("num_attention_heads"), vc.get("head_dim")) in ENGINE_TOWERS
+
+
+def _clamp_scalar(ck: C.Checkpoint, key: str) -> float:
+    if key not in ck.t:
+        raise S.ConvertError(f"use_clipped_linears is True, but the checkpoint has no {key}")
+    vals = ck.values(key)
+    if vals.size != 1:
+        raise S.ConvertError(f"{key} has shape {list(vals.shape)}, expected scalar")
+    v = float(vals.reshape(-1)[0])
+    if not math.isfinite(v):
+        raise S.ConvertError(f"{key} is non-finite ({v})")
+    return v
+
+
+def _vision_layer_clamps(ck: C.Checkpoint, layer: int) -> list[tuple[str, float]]:
+    """Reads and validates one vision layer's 7 clipped linears x 4 clamp scalars."""
+    base = f"{VISION}encoder.layers.{layer}."
+    in_bounds: dict[str, tuple[float, float]] = {}
+    out: list[tuple[str, float]] = []
+    for hf_name, gguf_name in VISION_CLAMP_LINEARS:
+        vals = {b: _clamp_scalar(ck, f"{base}{hf_name}.{b}") for b in CLAMP_BOUNDS}
+        if vals["input_min"] > vals["input_max"] or vals["output_min"] > vals["output_max"]:
+            raise S.ConvertError(f"vision layer {layer} {hf_name}: inverted clamp bounds {vals}")
+        in_bounds[hf_name] = (vals["input_min"], vals["input_max"])
+        for b in CLAMP_BOUNDS:
+            out.append((f"v.blk.{layer}.{gguf_name}.{b}", vals[b]))
+    q_in, k_in, v_in = in_bounds["self_attn.q_proj"], in_bounds["self_attn.k_proj"], in_bounds["self_attn.v_proj"]
+    if not (q_in == k_in == v_in):
+        raise S.ConvertError(f"vision layer {layer}: q/k/v input clamp bounds differ ({q_in}, {k_in}, {v_in})")
+    g_in, u_in = in_bounds["mlp.gate_proj"], in_bounds["mlp.up_proj"]
+    if g_in != u_in:
+        raise S.ConvertError(f"vision layer {layer}: gate/up input clamp bounds differ ({g_in}, {u_in})")
+    return out
+
+
+def _vision_source_note(vc: dict) -> str:
+    parts = ["the checkpoint's BF16 vision tower"]
+    if vc.get("use_clipped_linears", False):
+        parts.append("with F32 clipped-linear input/output clamp bounds")
+    if not vc.get("standardize", True):
+        parts.append("with identity v.std_bias/v.std_scale")
+    return ", ".join(parts)
 
 
 def mmproj(ck: C.Checkpoint, out: pathlib.Path, name: str) -> None:
     """The vision tower as the clip GGUF the engine's encoder reads (llama.cpp's gemma4v layout)."""
     vc = ck.config["vision_config"]
     pp = json.loads((ck.dir / "processor_config.json").read_text(encoding="utf-8")).get("image_processor", {})
-    for k, want in (("model_type", "gemma4_vision"), ("hidden_activation", "gelu_pytorch_tanh"), ("attention_bias", False),
-                    ("use_clipped_linears", False), ("standardize", True)):
+    for k, want in (("model_type", "gemma4_vision"), ("hidden_activation", "gelu_pytorch_tanh"), ("attention_bias", False)):
         if vc.get(k) != want:
             raise S.ConvertError(f"config.json: vision_config.{k} = {vc.get(k)!r}; the engine runs {want!r}")
+    clipped = vc.get("use_clipped_linears", False)
+    standardize = vc.get("standardize", True)
+    if not isinstance(clipped, bool) or not isinstance(standardize, bool):
+        raise S.ConvertError("config.json: vision_config.use_clipped_linears and standardize must be bool")
     h, patch, pool = int(vc["hidden_size"]), int(vc["patch_size"]), int(vc["pooling_kernel_size"])
+    n_layers = int(vc["num_hidden_layers"])
     if int(pp.get("patch_size", patch)) != patch or int(pp.get("pooling_kernel_size", pool)) != pool or pp.get("do_normalize"):
         raise S.ConvertError("processor_config.json: an image processor other than the tower's (patch, pooling, no normalisation)")
     if int(vc["num_attention_heads"]) * int(vc["head_dim"]) != h or vc.get("rope_parameters", {}).get("rope_type") != "default":
@@ -838,7 +897,7 @@ def mmproj(ck: C.Checkpoint, out: pathlib.Path, name: str) -> None:
                     ("clip.vision.patch_size", patch, "u32"),
                     ("clip.vision.embedding_length", h, "u32"),
                     ("clip.vision.feed_forward_length", int(vc["intermediate_size"]), "u32"),
-                    ("clip.vision.block_count", int(vc["num_hidden_layers"]), "u32"),
+                    ("clip.vision.block_count", n_layers, "u32"),
                     ("clip.vision.attention.head_count", int(vc["num_attention_heads"]), "u32"),
                     ("clip.vision.attention.layer_norm_epsilon", C.f32(vc["rms_norm_eps"]), "f32"),
                     ("clip.vision.projector.scale_factor", pool, "u32"),
@@ -856,7 +915,12 @@ def mmproj(ck: C.Checkpoint, out: pathlib.Path, name: str) -> None:
             w.add_raw(gname, list(reversed(a.shape)), "F32", a.tobytes())
 
     used = {VISION + "patch_embedder.input_proj.weight", *VISION_GLOBAL}
-    used |= {f"{VISION}encoder.layers.{l}.{k}" for l in range(int(vc["num_hidden_layers"])) for k in VISION_BLOCK}
+    if standardize:
+        used |= set(VISION_STD)
+    used |= {f"{VISION}encoder.layers.{l}.{k}" for l in range(n_layers) for k in VISION_BLOCK}
+    if clipped:
+        used |= {f"{VISION}encoder.layers.{l}.{hf}.{b}" for l in range(n_layers)
+                 for hf, _ in VISION_CLAMP_LINEARS for b in CLAMP_BOUNDS}
     left = [k for k in ck.t if k.startswith((VISION, "model.embed_vision.")) and k not in used]
     if left:
         raise S.ConvertError("vision tensors with no pack counterpart: " + ", ".join(left[:8]))
@@ -866,9 +930,20 @@ def mmproj(ck: C.Checkpoint, out: pathlib.Path, name: str) -> None:
     put("v.patch_embd.weight", pw.reshape(h, patch, patch, 3).transpose(0, 3, 1, 2), "F32")
     for k, (g, ty) in VISION_GLOBAL.items():
         put(g, ck.values(k), ty)
-    for l in range(int(vc["num_hidden_layers"])):
+    if standardize:
+        for k, (g, ty) in VISION_STD.items():
+            if k not in ck.t:
+                raise S.ConvertError(f"vision_config.standardize is True, but the checkpoint has no {k}")
+            put(g, ck.values(k), ty)
+    else:
+        put("v.std_bias", np.zeros((h,), dtype=np.float32), "F32")
+        put("v.std_scale", np.ones((h,), dtype=np.float32), "F32")
+    for l in range(n_layers):
         for k, (g, ty) in VISION_BLOCK.items():
             put(f"v.blk.{l}.{g}", ck.values(f"{VISION}encoder.layers.{l}.{k}"), ty)
+        if clipped:
+            for gname, val in _vision_layer_clamps(ck, l):
+                put(gname, np.array([val], dtype=np.float32), "F32")
     w.write(out)
 
 
@@ -909,7 +984,8 @@ def build(a, Job, fingerprint, die) -> None:
         vision = runs_vision(ck)
         for k in ("vision_config", "audio_config"):   # the towers the pack does not carry
             if ck.config.get(k) and not (k == "vision_config" and vision):
-                print(f"not converted: the checkpoint's {ck.config[k].get('model_type')} (the pack reads text only)",
+                carried = "text and vision" if vision else "text"
+                print(f"not converted: the checkpoint's {ck.config[k].get('model_type')} (the pack reads {carried} only)",
                       flush=True)
         if plan.dr and plan.d_ordered:
             print("the drafter's ordered (centroid) head: its centroids and token ordering are not converted, the "
@@ -959,7 +1035,7 @@ def build(a, Job, fingerprint, die) -> None:
                 "license": {"name": LICENSE.get(lic, lic)},
                 "hf_config": ck.config,
                 "assistant": {"source": dr.dir.name, "config": dr.config} if dr else None,
-                "vision": {"projector": "gemma4v", "source": "the checkpoint's BF16 vision tower"} if vision else None,
+                "vision": {"projector": "gemma4v", "source": _vision_source_note(ck.config["vision_config"])} if vision else None,
                 "checkpoint": {
                     "dir": pathlib.Path(a.checkpoint).name,
                     "config_sha256": hashlib.sha256((ck.dir / "config.json").read_bytes()).hexdigest(),
