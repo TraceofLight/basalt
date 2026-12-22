@@ -1,7 +1,7 @@
 // src/models/gemma4/vision_parity.cpp - Gemma 4's image encoder on the real projector: per picture its plan, the encode time
 // and the rows, written for an outside reference with the picture the encoder read.
 //
-//   gemma4_vision_parity <model.basalt | mmproj.gguf> [--dump DIR] [--reps N] [--cells N] <image>...
+//   gemma4_vision_parity <model.basalt | mmproj.gguf> [--dump DIR] [--reps N] [--cells N] [--hold] <image>...
 //
 // --dump: DIR/<name>.rgb (the prepared picture, interleaved u8), DIR/<name>.dims (its width and height), DIR/<name>.f32 (the
 // rows [cells][width] as float32) and DIR/<name>.pooled.f32 (the pooled rows before the projection). The time is the mean of
@@ -48,7 +48,7 @@ bool write_bytes(const std::string& path, const void* p, size_t n) {
 int main(int argc, char** argv) {
     std::string model, dump;
     int reps = 3, cells = 280, fail = 0;
-    bool dump_layers = false;
+    bool dump_layers = false, hold = false;
     std::vector<std::string> images;
     for (int i = 1; i < argc; ++i) {
         const std::string a = argv[i];
@@ -56,11 +56,12 @@ int main(int argc, char** argv) {
         else if (a == "--reps" && i + 1 < argc) reps = std::max(1, std::atoi(argv[++i]));
         else if (a == "--cells" && i + 1 < argc) cells = std::max(1, std::atoi(argv[++i]));
         else if (a == "--layers") dump_layers = true;
+        else if (a == "--hold") hold = true;
         else if (model.empty()) model = a;
         else images.push_back(a);
     }
     if (model.empty() || images.empty()) {
-        std::fprintf(stderr, "usage: gemma4_vision_parity <model.basalt | mmproj.gguf> [--dump DIR] [--reps N] [--cells N] <image>...\n");
+        std::fprintf(stderr, "usage: gemma4_vision_parity <model.basalt | mmproj.gguf> [--dump DIR] [--reps N] [--cells N] [--hold] <image>...\n");
         return 2;
     }
     std::string err;
@@ -76,7 +77,7 @@ int main(int argc, char** argv) {
     vision::Mmproj mp;
     if (!mp.open(range, err, kProjector)) { std::printf("%s\n", err.c_str()); return 2; }
     vision::CudaEncoder gpu;
-    if (!gpu.init(mp, cells, err)) { std::printf("cuda init: %s\n", err.c_str()); return 2; }
+    if (!gpu.init(mp, cells, err, hold)) { std::printf("cuda init: %s\n", err.c_str()); return 2; }
     const int patch = mp.hp().patch, k = mp.hp().merge, width = mp.hp().proj;
     std::printf("encoder: %d layers, %d wide, cells of %d x %d patches, device region %.0f MiB (weights %.0f MiB) for %d cells\n",
                 mp.hp().layers, mp.hp().embd, k, k, gpu.device_bytes() / 1048576.0, gpu.weights_bytes() / 1048576.0, cells);

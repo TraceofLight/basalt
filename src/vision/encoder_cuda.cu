@@ -139,6 +139,7 @@ struct CudaEncoder::Impl {
     size_t o_wpatch = 0, o_wpatch2 = 0, o_bpatch = 0, o_pos = 0, o_postw = 0, o_postb = 0, o_bm0 = 0, o_bm2 = 0, o_wm0 = 0, o_wm2 = 0, o_newline = 0;
     size_t o_wpatch16 = 0, o_cls = 0;
     std::vector<LayerOff> LO;
+    void* held = nullptr;   // hold: the whole weight image on the card
     // placement
     uint8_t* arena = nullptr;
     size_t arena_size = 0;
@@ -171,6 +172,7 @@ struct CudaEncoder::Impl {
             cudaFree(own);
             own = nullptr;
         }
+        if (held) cudaFree(held);
         release_image();
         if (blas) cublasDestroy(blas);
         if (stream) cudaStreamDestroy(stream);
@@ -178,8 +180,8 @@ struct CudaEncoder::Impl {
         for (cudaEvent_t ev : {copied[0], copied[1], done[0], done[1]})
             if (ev) cudaEventDestroy(ev);
     }
-    // the weight bytes the device region holds: the pooled tower's head and two layer slots, else the whole image
-    size_t dev_weights() const { return pool ? o_layers + 2 * layer_bytes : wbytes; }
+    // the weight bytes the device region holds: none when held, the pooled tower's head and two layer slots, else the whole image
+    size_t dev_weights() const { return held ? 0 : pool ? o_layers + 2 * layer_bytes : wbytes; }
     void release_image() {
         if (!image) return;
         if (image_pinned) {
@@ -612,8 +614,27 @@ struct CudaEncoder::Impl {
         return max_tokens > 0 && max_tokens <= INT_MAX / (K * K) ? dev_weights() + work((size_t) max_tokens * K * K).total() : 0;
     }
 
+    bool hold(std::string& e) {
+        if (!image || !stream) { e = "the encoder weights are not staged"; return false; }
+        const basalt::core::OnDevice od(device);
+        if (cudaMalloc(&held, wbytes) != cudaSuccess) {
+            (void) cudaGetLastError();
+            held = nullptr;
+            e = "no device memory to keep the image encoder on the card (" + std::to_string(wbytes >> 20) + " MiB)";
+            return false;
+        }
+        if (cudaMemcpyAsync(held, image, wbytes, cudaMemcpyHostToDevice, stream) != cudaSuccess ||
+            cudaStreamSynchronize(stream) != cudaSuccess) {
+            (void) cudaGetLastError();
+            e = "failed copying the image encoder's weights to the card";
+            return false;
+        }
+        release_image();
+        return true;
+    }
+
     bool attach(void* base, size_t bytes, int max_tokens, std::string& e) {
-        if (!image) { e = "the encoder weights are not staged"; return false; }
+        if (!image && !held) { e = "the encoder weights are not staged"; return false; }
         if (max_tokens <= 0 || max_tokens > INT_MAX / (K * K)) { e = "invalid max_tokens"; return false; }
         if (!create(e)) return false;
         const int new_nmax = max_tokens * K * K;
@@ -638,13 +659,14 @@ struct CudaEncoder::Impl {
         arena = (uint8_t*) base;
         arena_size = bytes;
         nmax = new_nmax;
-        auto at = [&](size_t off) { return arena + off; };
+        uint8_t* const weights = held ? (uint8_t*) held : arena;
+        auto at = [&](size_t off) { return weights + off; };
         wpatch = (float*) at(o_wpatch); wpatch2 = (float*) at(o_wpatch2); bpatch = (float*) at(o_bpatch); pos = (float*) at(o_pos);
         postw = (float*) at(o_postw); postb = (float*) at(o_postb); newline = (float*) at(o_newline); bm0 = (float*) at(o_bm0); bm2 = (float*) at(o_bm2);
         wm0 = (__nv_bfloat16*) at(o_wm0); wm2 = (__nv_bfloat16*) at(o_wm2);
         wpatch16 = (__nv_bfloat16*) at(o_wpatch16); clsrow = (float*) at(o_cls);
         stdb = (float*) at(o_stdb); stds = (float*) at(o_stds);
-        L.resize(pool ? 2 : layers);   // the pooled tower's two slots, laid out as its first layer
+        L.resize(pool && !held ? 2 : layers);   // the pooled tower's two slots (every layer when held), laid out as its first layer
         for (int l = 0; l < (int) L.size(); ++l) {
             LayerOff o = LO[pool ? 0 : l];
             if (pool)
@@ -659,14 +681,14 @@ struct CudaEncoder::Impl {
             y.apost = (float*) at(o.apost); y.fpost = (float*) at(o.fpost); y.qn = (float*) at(o.qn); y.kn = (float*) at(o.kn);
         }
         size_t cur = dev_weights();
-        auto next = [&](size_t n) { uint8_t* p = at(cur); cur += n; return p; };
+        auto next = [&](size_t n) { uint8_t* p = arena + cur; cur += n; return p; };
         d_patches = (float*) next(w.patches); x = (float*) next(w.x); g = (float*) next(w.g);
         act = (__nv_bfloat16*) next(w.act); rope = (float*) next(w.rope);
         qh = (__half*) next(w.q); kh = (__half*) next(w.k); vh = (__half*) next(w.v);
         d_out = (float*) next(w.out);
         uint8_t* ws = next(w.blas);
         CB(cublasSetWorkspace(blas, ws, w.blas));
-        CK(cudaMemcpyAsync(arena, image, pool ? o_layers : wbytes, cudaMemcpyHostToDevice, stream));
+        if (!held) CK(cudaMemcpyAsync(arena, image, pool ? o_layers : wbytes, cudaMemcpyHostToDevice, stream));
         // the padding columns of q, k, v stay zero for good: the kernels write columns 0..71 only
         if (DP != D) {
             CK(cudaMemsetAsync(qh, 0, (size_t) H * nmax * DP * sizeof(__half), stream));
@@ -686,7 +708,7 @@ struct CudaEncoder::Impl {
         nmax = 0;
     }
 
-    bool init(const Mmproj& m, int max_tokens, std::string& e) {
+    bool init(const Mmproj& m, int max_tokens, std::string& e, bool keep) {
         if (max_tokens <= 0 || max_tokens > INT_MAX / (K * K)) { e = "invalid max_tokens"; return false; }
         if (own) {
             const basalt::core::OnDevice od(device);
@@ -695,7 +717,7 @@ struct CudaEncoder::Impl {
             own = nullptr;
         }
         if (!stage(m, false, e)) return false;
-        if (!create(e)) { release_image(); return false; }
+        if (!create(e) || (keep && !hold(e))) { release_image(); return false; }
         const basalt::core::OnDevice od(device);
         void* base = nullptr;
         const size_t bytes = arena_bytes(max_tokens);
@@ -907,6 +929,7 @@ struct CudaEncoder::Impl {
         const float scale_log2 = 1.4426950408889634f;   // unscaled scores
         // layer l into slot l % 2 once the layer before it there is spent
         auto issue = [&](int l) {
+            if (held) return true;
             const int sl = l & 1;
             CK(cudaStreamWaitEvent(copy_stream, done[sl], 0));
             CK(cudaMemcpyAsync(L[sl].ln1w, image + o_layers + (size_t) l * layer_bytes, layer_bytes, cudaMemcpyHostToDevice, copy_stream));
@@ -916,9 +939,9 @@ struct CudaEncoder::Impl {
         for (int l = 0; l < std::min(layers, 2); ++l)
             if (!issue(l)) return false;
         for (int l = 0; l < layers; ++l) {
-            const Layer& y = L[l & 1];
+            const Layer& y = L[(size_t) (held ? l : l & 1)];
             const PoolClamps& pc = pool_clamps[l];
-            CK(cudaStreamWaitEvent(stream, copied[l & 1], 0));
+            if (!held) CK(cudaStreamWaitEvent(stream, copied[l & 1], 0));
             launch_rmsnorm(x, y.ln1w, act, n, eps, stream, E, pc.qkv_in);
             if (!gemm_bf16(act, y.wqkv, g, n, 3 * E, E)) return false;
             launch_qkv_normed(g, y.qn, y.kn, rope, qh, kh, vh, n, eps, stream, E, H, D, pc.q_out, pc.k_out, pc.v_out);
@@ -950,8 +973,8 @@ struct CudaEncoder::Impl {
 CudaEncoder::CudaEncoder() : impl_(new Impl) {}
 CudaEncoder::~CudaEncoder() = default;
 
-bool CudaEncoder::init(const Mmproj& mp, int max_tokens, std::string& err) {
-    if (impl_->init(mp, max_tokens, err)) return true;
+bool CudaEncoder::init(const Mmproj& mp, int max_tokens, std::string& err, bool hold) {
+    if (impl_->init(mp, max_tokens, err, hold)) return true;
     if (err.empty()) err = impl_->err;
     return false;
 }
@@ -971,6 +994,7 @@ bool CudaEncoder::encode_padded(const Image& img, std::vector<float>& out, const
 
 bool CudaEncoder::stage(const Mmproj& mp, bool pinned, std::string& err) { return impl_->stage(mp, pinned, err); }
 bool CudaEncoder::create(std::string& err) { return impl_->create(err); }
+bool CudaEncoder::hold(std::string& err) { return impl_->hold(err); }
 size_t CudaEncoder::weights_bytes() const { return impl_->wbytes; }
 bool CudaEncoder::weights_pinned() const { return impl_->image_pinned; }
 void CudaEncoder::set_fail_pinned_weights(bool fail) { impl_->fail_pinned_weights = fail; }

@@ -100,6 +100,7 @@ struct LoadRequest {
     int64_t max_context = 0;          ///< --max-context, or the default every model shares
     int sessions = 1;                 ///< sessions the model will be asked for (its slots)
     bool vision = false;              ///< --vision: requests may carry images (each slot keeps buffers for one)
+    bool vision_resident = false;     ///< --vision-resident: the image encoder's weights stay on the card
     bool audio_resident = false;      ///< --audio-resident: the audio encoder's weights stay on the card
     std::string expert_profile;       ///< the routing order of the experts (empty: the file's own order)
     int expert_cache = 0;             ///< VRAM expert slots over all layers (0 or -1: from the free memory)

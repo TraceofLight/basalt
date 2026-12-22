@@ -409,6 +409,7 @@ bool load_request(const basalt::program::CommonOptions& o, const basalt::core::M
     lreq.max_context = o.max_context;
     lreq.sessions = std::max(o.batch, 1);
     lreq.vision = o.vision;
+    lreq.vision_resident = o.vision_resident;
     lreq.audio_resident = o.audio_resident;
     lreq.expert_profile = o.expert_profile;
     const std::string key = profile_key(model_file.meta());

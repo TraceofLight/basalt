@@ -77,6 +77,8 @@
 "                       for the encoder and give them back refilled\n"
 "  --vision-external    --serve takes images whose embeddings come from basalt-vision --model FILE\n"
 "                       (GENI requests)\n"
+"  --vision-resident    with --vision: the image encoder's weights stay on the card (353 MiB on the E4B)\n"
+"                       instead of being copied there for every picture and video frame\n"
 "  --audio-resident     with --vision: the audio encoder's weights stay on the card (589 MiB on the E4B)\n"
 "                       instead of being copied there for every clip\n"
 "  --no-prompt-skip     a model that stops far prompt rows short runs them through every layer: slower\n"

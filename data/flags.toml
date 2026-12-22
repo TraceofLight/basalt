@@ -160,6 +160,9 @@ no-capture.doc = {binary = "CLI", text = "Run layers directly, not as graphs. Ne
 vision.help = "--serve takes images and videos, encoded in this process (it reads the model\nfile's vision/mmproj in place): ENC and ENCV requests borrow expert-cache slots\nfor the encoder and give them back refilled"
 vision-external.help = "--serve takes images whose embeddings come from basalt-vision --model FILE\n(GENI requests)"
 vision-external.doc = {binary = "serve", default = "off", text = "The server takes images whose embeddings come from `basalt-vision --model FILE` (the server's `vision` with a GPU number starts it)."}
+vision-resident.flag = {models = ["gemma4"]}
+vision-resident.help = "with --vision: the image encoder's weights stay on the card (353 MiB on the E4B)\ninstead of being copied there for every picture and video frame"
+vision-resident.doc = {type = "switch", default = "off", text = "Gemma 4, with `vision` `dynamic`. The image encoder's weights stay on the card (353 MiB on the E4B) instead of being copied there for every picture and video frame: faster on a narrow PCIe link."}
 audio-resident.flag = {models = ["gemma4"]}
 audio-resident.help = "with --vision: the audio encoder's weights stay on the card (589 MiB on the E4B)\ninstead of being copied there for every clip"
 audio-resident.doc = {type = "switch", default = "off", text = "Gemma 4 E4B, with `vision` `dynamic`. The audio encoder's weights stay on the card (589 MiB) instead of being copied there for every clip: a faster first token, most of all on a narrow PCIe link."}

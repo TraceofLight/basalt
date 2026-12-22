@@ -462,16 +462,18 @@ model::Result Gemma4Model::plan(const model::LoadRequest& req, core::LoadPlan& r
     if (req.vision) {
         size_t before = 0, after = 0, total = 0;
         basalt::core::gpu_mem_info(&before, &total);
-        if (!vis_.stage(pack_.vision, g.n_embd, g.image_cells, err)) return fail("vision: " + err);
+        if (!vis_.stage(pack_.vision, g.n_embd, g.image_cells, req.vision_resident, err)) return fail("vision: " + err);
         basalt::core::gpu_mem_info(&after, &total);
-        vision_modules = std::min<uint64_t>(before > after ? before - after : 0, kCardSpare / 4);
+        const uint64_t taken = before > after ? before - after : 0, kept = req.vision_resident ? core::cuda_malloc_bytes(vis_.weights_bytes()) : 0;
+        vision_modules = std::min<uint64_t>(taken > kept ? taken - kept : 0, kCardSpare / 4);
         const uint64_t region = vis_.region_bytes(), lent = PromptPath::bytes(g, n_ff_pad_, mlp_nvfp4_, want, kv_, mxfp8_experts_);
         vision_room = region > lent ? region - lent : 0;
         vis_.set_lender({[this](uint64_t bytes, std::string& e) { return lend_room(bytes, e); }, [this] { refill(); }});
-        basalt::log::info("basalt gemma4", "image encoder: %.2f GiB staged in page-locked RAM (its kernels' %.0f MiB inside the "
+        basalt::log::info("basalt gemma4", "image encoder: %.2f GiB %s (its kernels' %.0f MiB inside the "
                           "card's spare), a request's pictures take %.2f GiB of the card while they are read, lent by the prompt "
                           "path's buffers (%.2f GiB)",
-                          (double) vis_.weights_bytes() / (double) kGiB, (double) vision_modules / (double) kMiB,
+                          (double) vis_.weights_bytes() / (double) kGiB,
+                          req.vision_resident ? "kept on the card" : "staged in page-locked RAM", (double) vision_modules / (double) kMiB,
                           (double) region / (double) kGiB, (double) lent / (double) kGiB);
         if (!pack_.audio.empty() && pack_.audio.bytes > 0) {
             if (!aud_.stage(pack_.audio, g.n_embd, req.audio_resident, err)) return fail("audio: " + err);
@@ -486,6 +488,7 @@ model::Result Gemma4Model::plan(const model::LoadRequest& req, core::LoadPlan& r
         }
     }
 
+    if (req.vision_resident && !vis_.staged()) basalt::log::warn("basalt gemma4", "--vision-resident off: it needs --vision");
     if (req.audio_resident && !aud_.staged())
         basalt::log::warn("basalt gemma4", "--audio-resident off: it needs --vision and a pack with an audio encoder");
 
@@ -709,7 +712,8 @@ void plan_memory(const model::MemoryAsk& ask, model::MemoryPlan& p) {
     c.workspace = shared;
     c.kv_full = conv;
     c.kv_per_token = full_position_bytes(g, kv);
-    if (req.vision && req.audio_resident && !pack.audio.empty()) c.vision = core::cuda_malloc_bytes(pack.audio.bytes);
+    if (req.vision && req.vision_resident) c.vision += core::cuda_malloc_bytes(pack.vision.bytes);
+    if (req.vision && req.audio_resident && !pack.audio.empty()) c.vision += core::cuda_malloc_bytes(pack.audio.bytes);
     const uint64_t free_b = c.free > c.weights + c.vision ? c.free - c.weights - c.vision : 0;
     const core::KvFloorShape shape = kv_floor_shape(pack, kv, drafter, want, (int) n_sess, core::vmm::supported() ? core::vmm::granularity() : 0);
     if (want < 1024 || (g.context_length > 0 && want > g.context_length)) {

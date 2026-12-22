@@ -18,7 +18,8 @@ namespace basalt::models::gemma4 {
 /// --vision (dynamic): the projector of the pack's `vision/mmproj` section staged once in page-locked RAM. It holds no VRAM
 /// at rest: a request's pictures get one device region (the weights before the tower's layers, two layers streamed through
 /// it and the work buffers for the largest picture), its room lent by the model (the lender, vision::RegionLender), and
-/// `release` gives the region back and the lender its room.
+/// `release` gives the region back and the lender its room. `resident` (--vision-resident) keeps the weights on the card
+/// instead: a request borrows the work buffers alone.
 class ImageEncoder {
 public:
     ImageEncoder();
@@ -29,7 +30,7 @@ public:
     /// Stages the projector for pictures of at most `max_cells` cells, makes the stream and product handle, and encodes one
     /// picture of the largest size in a temporary region (the product library loads its kernels on first use): call before
     /// the caches are sized.
-    bool stage(const core::FileRange& section, int n_embd, int max_cells, std::string& err);
+    bool stage(const core::FileRange& section, int n_embd, int max_cells, bool resident, std::string& err);
     bool staged() const { return enc_ != nullptr; }
     /// The model's lender, set once after `stage` (the warm-up's region takes free memory, before the caches are sized).
     void set_lender(vision::RegionLender lender) { region_.set_lender(std::move(lender)); }

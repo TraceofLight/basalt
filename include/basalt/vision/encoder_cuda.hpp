@@ -20,8 +20,9 @@ public:
     CudaEncoder(const CudaEncoder&) = delete;
     CudaEncoder& operator=(const CudaEncoder&) = delete;
 
-    /// Uploads the weights of `mp` to the current device and sizes the buffers for `max_tokens` merged tokens.
-    bool init(const Mmproj& mp, int max_tokens, std::string& err);
+    /// Uploads the weights of `mp` to the current device and sizes the buffers for `max_tokens` merged tokens
+    /// (`hold`: as below).
+    bool init(const Mmproj& mp, int max_tokens, std::string& err, bool hold = false);
 
     /// The lent-memory form of `init`: `stage` copies the weights into one host image (page-locked when `pinned`, so
     /// the upload runs at link speed), `create` makes the stream and product handle on the current device, and
@@ -32,6 +33,9 @@ public:
     /// pageable host memory.
     bool stage(const Mmproj& mp, bool pinned, std::string& err);
     bool create(std::string& err);
+    /// Keeps every weight on the card from here on (weights_bytes() of it) and frees the host image: an attach and an encode
+    /// copy no weights and the region holds the work buffers alone. After `create`, before `attach`.
+    bool hold(std::string& err);
     size_t weights_bytes() const;
     /// Whether the staged weight image is page-locked (false when the driver refused pinning and the image is pageable).
     bool weights_pinned() const;
