@@ -28,6 +28,8 @@ struct Geometry {
     int pad_token = 0;
     int image_token = -1;
     int image_cells = 0;
+    int video_cells = 70;
+    int video_max_frames = 32;
     bool bidir_vision = false;                          ///< the rows a picture becomes at most (vision_config.default_output_length)
     int64_t context_length = 0;
     std::vector<bool> swa;                        ///< per layer: a sliding-window layer

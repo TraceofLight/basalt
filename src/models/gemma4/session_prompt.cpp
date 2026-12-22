@@ -2,6 +2,8 @@
 // and its rows.
 #include "models/gemma4/session_internal.hpp"
 
+#include "basalt/vision/video.hpp"
+
 namespace basalt::models::gemma4 {
 
 // A prompt read in pieces of the canonical grid (each ends at the next multiple of kChunk of the absolute position): a
@@ -77,6 +79,32 @@ model::Result Session::encode_image(const uint8_t* data, size_t bytes, std::vect
     std::string err;
     if (!enc.encode(data, bytes, rows, n_rows, err)) return {model::Status::Error, "gemma4: " + err};
     grid = {};
+    return {};
+}
+
+model::Result Session::encode_video(const std::string& path, double fps, int max_frames,
+                                    const std::function<bool(const std::vector<float>& rows, int n)>& group, int& groups,
+                                    model::ImageGrid& grid, std::vector<double>& times) {
+    ImageEncoder& enc = m_.encoder();
+    if (!enc.staged()) return {model::Status::NotImplemented, "gemma4: started without --vision"};
+    const int cap = max_frames > 0 ? std::min(max_frames, g_.video_max_frames) : g_.video_max_frames;
+    basalt::vision::VideoOptions vo;
+    vo.sample = [fps, cap](int64_t total, double src_fps) { return sample_video_frames(total, src_fps, fps, cap); };
+    vo.source_size = true;
+    vo.max_held_pixels = 1ll << 30;
+    basalt::vision::Video v;
+    std::string err;
+    if (!basalt::vision::read_video(path, vo, v, err)) return {model::Status::Error, "gemma4: " + err};
+    const int n = (int) v.indices.size();
+    ImagePlan plan;
+    if (!enc.encode_frames(v.frames, n, v.canvas.w, v.canvas.h, g_.video_cells, group, plan, err))
+        return {model::Status::Error, "gemma4: " + err};
+    groups = n;
+    grid = {plan.cols, plan.rows};
+    times.clear();
+    times.reserve((size_t) n);
+    const double rate = v.fps > 0.0 ? v.fps : 24.0;
+    for (int i = 0; i < n; ++i) times.push_back((double) v.indices[(size_t) i] / rate);
     return {};
 }
 
