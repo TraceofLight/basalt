@@ -187,6 +187,7 @@ public:
     std::string kv_pool_line() const override;
     int kv_fits_after(int64_t positions, const ModelSession& freed) override;
     int prefill_window_rows() const override { return pooled_.empty() ? 0 : kChunk; }
+    int64_t prompt_checkpoint_rows() const override { return m_.flags().prompt_cache_every; }
     // with experts off the card a chunk's prompt path takes the tier's copies for its staging (PromptPath::begin shrinks
     // it): its chunks read between the windows, which run on the whole tier
     int prefill_beside_rows() const override { return m_.experts_off() ? std::numeric_limits<int>::max() : 1; }

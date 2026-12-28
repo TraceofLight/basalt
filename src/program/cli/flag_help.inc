@@ -126,7 +126,7 @@
 "                       whole --max-context, and the batch windows are sized for N: more costs more\n"
 "                       memory at start. A model of one slot takes no slot flag\n"
 "  --prompt-cache-every N  --serve: keep up to four checkpoints inside a long message, every N\n"
-"                       tokens (Muse Glimmer: multiples of 2048, default 0: off)\n"
+"                       tokens (Muse Glimmer, Gemma 4: multiples of 2048, default 0: off)\n"
 "  --late-edit-checkpoint  --serve: keep one extra checkpoint near the end of a long text read\n"
 "                       (one running slot and a spare checkpoint, off by default)\n"
 "  --turn-token ID      --serve: the token that opens a chat turn (default the pack's)\n"

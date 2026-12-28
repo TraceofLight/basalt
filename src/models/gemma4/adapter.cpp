@@ -78,6 +78,11 @@ public:
     model::KvFormats kv_formats() const override { return {{"fp16"}, {"fp8"}, {"nvfp4"}}; }
     std::optional<int> finish_flags(program::CommonOptions& o) const override {
         if (const auto code = model::check_kv(kv_formats(), o.kv, "basalt gemma4")) return code;
+        // a prompt reads in pieces that end at multiples of kChunk: a checkpoint anywhere else would cut one
+        if (o.prompt_cache_every % kChunk != 0) {
+            basalt::log::error("basalt gemma4", "--prompt-cache-every must be a multiple of %d tokens", kChunk);
+            return 2;
+        }
         // the pack's assistant drafter offers its own draft count plus the anchor unless --spec caps it
         core::ModelFile file;
         std::string err;
