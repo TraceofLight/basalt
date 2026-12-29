@@ -29,6 +29,17 @@ model::Result Session::prefill_chunk(const model::PrefillRequest& r) {
     if (r.n_images > 0 && g_.bidir_vision)
         return {model::Status::Error, "gemma4: a picture that attends both ways is read on its own"};
     int windows = 0, t0 = 0;
+    bool prompt_active = false;
+    struct PromptGuard {
+        PromptPath& p;
+        bool& active;
+        ~PromptGuard() {
+            if (active) {
+                p.end();
+                active = false;
+            }
+        }
+    } prompt_guard{sh_->prompt, prompt_active};
     std::vector<PromptPath::PictureRows> pics;   // the piece's
     for (; t0 < r.n_tokens;) {
         if (r.stop && r.stop()) break;
@@ -36,11 +47,10 @@ model::Result Session::prefill_chunk(const model::PrefillRequest& r) {
         const int n = (int) std::min<int64_t>(r.n_tokens - t0, (at / kChunk + 1) * kChunk - at);
         picture_rows(r, at, n, pics);
         if (n > kRows || !pics.empty()) {   // the prompt path
-            if (!sh_->prompt.begin(ps, err)) return {model::Status::Error, "gemma4: " + err};
-            struct End {
-                PromptPath& p;
-                ~End() { p.end(); }
-            } end{sh_->prompt};
+            if (!prompt_active) {
+                if (!sh_->prompt.begin(ps, err)) return {model::Status::Error, "gemma4: " + err};
+                prompt_active = true;
+            }
             try {
                 sh_->prompt.chunk(r.tokens + t0, n, at, caches_, ps, r.beside, pics);
             } catch (const std::exception& e) {
@@ -48,6 +58,10 @@ model::Result Session::prefill_chunk(const model::PrefillRequest& r) {
             }
             if (!check(err)) return {model::Status::Error, "gemma4: " + err};
             if (cudaStreamSynchronize(ps) != cudaSuccess) return {model::Status::Error, "gemma4: the prompt failed"};
+            if (r.beside) {
+                sh_->prompt.end();
+                prompt_active = false;
+            }
             hist_.insert(hist_.end(), r.tokens + t0, r.tokens + t0 + n);
             for (const PromptPath::PictureRows& p : pics)   // as a picture read on its own leaves them
                 std::fill_n(hist_.end() - n + p.at, p.n, g_.image_token);
@@ -64,6 +78,10 @@ model::Result Session::prefill_chunk(const model::PrefillRequest& r) {
             win_pos_ = at;
             win_rows_ = n;
         } else {
+            if (prompt_active) {
+                sh_->prompt.end();
+                prompt_active = false;
+            }
             if (!forward(r.tokens + t0, n, at, 0, err)) return {model::Status::Error, "gemma4: " + err};
             hist_.insert(hist_.end(), r.tokens + t0, r.tokens + t0 + n);
             win_pos_ = at;
