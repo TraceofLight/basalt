@@ -153,7 +153,8 @@ public:
     /// The widest window for a copy behind a match of `match` tokens. `neural`: the drafter's widest window; `lookup`: the
     /// verifier's. At most `neural` means no wide window.
     int cap(int neural, int lookup, int match) const;
-    /// The same for a periodic series, which has no match length: three observed periods stand behind it.
+    /// The same for a periodic series, which has no match length: three observed periods stand behind it. It starts at 16
+    /// rows, or at twice a wider neural window: a series is asked for only past that window.
     int series_cap(int neural, int lookup) const;
     /// After a round: its rows `t` and the drafts accepted. `copied`: its drafts were a copy; `match`: the copy's match
     /// length, 0 for a series.

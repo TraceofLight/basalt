@@ -435,6 +435,17 @@ int run_wide_copy_test() {
         copied(w, kShort, kNeural, 3);
         check(rows(w, kShort, false, false) == 8 && w.series_cap(kNeural, kLookup) == kNeural, "copies behind a match go on without them");
     }
+    {   // a block drafter's window is as wide as the 16 rows a series starts at elsewhere
+        constexpr int kBlock = 16;
+        WideCopy w;
+        check(w.series_cap(kBlock, kLookup) == 32, "a series starts past a block drafter's window");
+        check(w.series_cap(8, kLookup) == 16 && w.series_cap(kBlock, 24) == 24, "at twice the window, within the verifier's rows");
+        check(w.cap(kBlock, kLookup, kStrong) == kBlock, "a copy behind a match still starts at the window");
+        w.observe(kBlock, kLookup, true, 0, 32, 1);
+        check(w.series_cap(kBlock, kLookup) == kBlock, "a series that breaks off waits beside a block drafter too");
+        for (int i = 0; i < WideCopy::kCooldown; ++i) w.observe(kBlock, kLookup, false, 0, kBlock, 1);
+        check(w.series_cap(kBlock, kLookup) == 32, "then tries again past the window");
+    }
     {
         WideCopy same;
         copied(same, 32, 8, 7);
