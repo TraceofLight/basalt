@@ -151,7 +151,7 @@ From 25 slots (16 on other single-card layouts, 32 on a pipelined split), a roun
 ## Drafter
 
 `--drafter` adds Meta's five-layer DFlash 2 (`dflash.*`, 1.74 GiB). It reads hidden rows at layers 1, 13, 25, 37 and 49 and drafts 16 tokens in one pass. The target checks every proposal. Use `--spec 16` (default) or `--spec 0` for plain decode.
-With one slot at `--spec 16`, greedy NVFP4 can check 32 rows of repeated text or 64 rows of a series at once. STQ checks up to 32 rows of either on one card. Sampling and grammars keep the regular window.
+With one slot at `--spec 16`, greedy NVFP4 can check 32 rows of repeated text or 64 rows of a series at once. STQ checks up to 32 rows of either on one card. A sampled request, or one under a grammar, starts a series at 32 rows and widens its other copies as they hold.
 Both packs use the wider NVFP4 widths on a two-card split if they fit at the same layer cut. Copies stay within a regular block's KV pages on each card. A partial series on a split keeps the usual lookup policy.
 When a repeated passage and neural drafts differ, the drafts keep a window if the last draft was fully accepted. A fully matched series that fills another window skips the intervening DFlash pass.
 
